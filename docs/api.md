@@ -39,6 +39,8 @@ Rules:
   - Partial: not zero, but has `'unsafe-eval'`, or objects are not blocked.
   - Full: neither problem.
   - With `'strict-dynamic'` plus a nonce or hash, ignore host sources, scheme sources and `'unsafe-inline'`.
+  - Browsers enforce every CSP policy: repeated headers and comma-separated policies all apply. Report-only policies are ignored.
+  - A weakness (unsafe scripts, `'unsafe-eval'` or unblocked objects) counts only if no enforced policy blocks it.
 - HSTS:
   - Full: max-age >= 31536000. Partial: 1 to 31535999.
   - Zero: missing, 0 or unreadable.
@@ -46,6 +48,7 @@ Rules:
   - Full: `'none'`, `'self'`, exact hosts, or XFO DENY/SAMEORIGIN.
   - Partial: a wildcard subdomain in frame-ancestors.
   - Zero: anything else, including `*` and ALLOW-FROM.
+  - When several enforced policies have frame-ancestors, the strictest one counts.
 - Referrer-Policy (use the last recognised value):
   - Full: no-referrer, same-origin, strict-origin, strict-origin-when-cross-origin.
   - Partial: origin, origin-when-cross-origin, no-referrer-when-downgrade.

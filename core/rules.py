@@ -73,11 +73,73 @@ def _has_nonce_or_hash(sources: list[str]) -> bool:
     return False
 
 
+def enforced_csp_policies(headers: dict[str, list[str]]) -> list[str]:
+    """Return every enforced CSP policy.
+
+    Repeated headers and comma-separated policies are all enforced.
+    Report-only headers are ignored.
+    """
+    policies = []
+    for value in headers.get(CSP_HEADER, []):
+        for part in value.split(","):
+            part = part.strip()
+            if part:
+                policies.append(part)
+    return policies
+
+
+@dataclass(frozen=True)
+class CspPolicy:
+    """What one enforced CSP policy blocks."""
+
+    has_script_directive: bool
+    blocks_unsafe_scripts: bool
+    blocks_unsafe_eval: bool
+    blocks_objects: bool
+
+
+def analyze_csp_policy(value: str) -> CspPolicy:
+    """Check what one enforced CSP policy blocks."""
+    directives = parse_csp_directives(value)
+    script_sources = directives.get("script-src", directives.get("default-src"))
+    object_sources = directives.get("object-src", directives.get("default-src"))
+    blocks_objects = (
+        object_sources is not None
+        and [source.lower() for source in object_sources] == ["'none'"]
+    )
+    if script_sources is None:
+        return CspPolicy(False, False, False, blocks_objects)
+
+    sources = [source.lower() for source in script_sources]
+    has_trust = _has_nonce_or_hash(sources)
+    if "'strict-dynamic'" in sources and has_trust:
+        # Ignore host sources, scheme sources and 'unsafe-inline'.
+        effective = [
+            source
+            for source in sources
+            if source.startswith("'") and source != "'unsafe-inline'"
+        ]
+    else:
+        effective = sources
+
+    allows_unsafe_source = any(
+        source in UNSAFE_SCRIPT_SOURCES for source in effective
+    )
+    if "'unsafe-inline'" in effective and not has_trust:
+        allows_unsafe_source = True
+
+    return CspPolicy(
+        has_script_directive=True,
+        blocks_unsafe_scripts=not allows_unsafe_source,
+        blocks_unsafe_eval="'unsafe-eval'" not in sources,
+        blocks_objects=blocks_objects,
+    )
+
+
 def evaluate_csp(headers: dict[str, list[str]]) -> Outcome:
     """Score Content-Security-Policy: 30 full, 15 partial, 0 zero."""
     max_points = 30
-    value = _first(headers, CSP_HEADER)
-    if value is None:
+    if not headers.get(CSP_HEADER):
         if _first(headers, CSP_REPORT_ONLY_HEADER) is not None:
             return Outcome(
                 CSP_HEADER, 0, max_points, "high", "csp.report_only",
@@ -90,47 +152,26 @@ def evaluate_csp(headers: dict[str, list[str]]) -> Outcome:
             "Without a CSP, the browser does not limit where scripts load from.",
         )
 
-    directives = parse_csp_directives(value)
-    script_sources = directives.get("script-src")
-    if script_sources is None:
-        script_sources = directives.get("default-src")
-    if script_sources is None:
+    policies = enforced_csp_policies(headers) or [""]
+    analyses = [analyze_csp_policy(policy) for policy in policies]
+
+    if not any(item.has_script_directive for item in analyses):
         return Outcome(
             CSP_HEADER, 0, max_points, "high", "csp.no_script_directive",
             "The CSP has no script-src or default-src directive.",
             "The browser does not restrict scripts without a script directive.",
         )
 
-    sources = [source.lower() for source in script_sources]
-    has_trust = _has_nonce_or_hash(sources)
-    has_strict_dynamic = "'strict-dynamic'" in sources
-    effective = sources
-    if has_strict_dynamic and has_trust:
-        # Ignore host sources, scheme sources and 'unsafe-inline'.
-        effective = [
-            source
-            for source in sources
-            if source.startswith("'") and source != "'unsafe-inline'"
-        ]
-
-    allows_unsafe_source = any(
-        source in UNSAFE_SCRIPT_SOURCES for source in effective
-    )
-    if "'unsafe-inline'" in effective and not has_trust:
-        allows_unsafe_source = True
-    if allows_unsafe_source:
+    # All enforced policies apply. A weakness counts only if no policy blocks it.
+    if not any(item.blocks_unsafe_scripts for item in analyses):
         return Outcome(
             CSP_HEADER, 0, max_points, "high", "csp.unsafe_script_sources",
             "The CSP allows unsafe script sources.",
             "Scripts can load from a wildcard, a scheme, data: or 'unsafe-inline'.",
         )
 
-    unsafe_eval = "'unsafe-eval'" in sources
-    object_sources = directives.get("object-src", directives.get("default-src"))
-    objects_blocked = (
-        object_sources is not None
-        and [source.lower() for source in object_sources] == ["'none'"]
-    )
+    unsafe_eval = not any(item.blocks_unsafe_eval for item in analyses)
+    objects_blocked = any(item.blocks_objects for item in analyses)
     if unsafe_eval or not objects_blocked:
         problems = []
         if unsafe_eval:
@@ -206,42 +247,50 @@ def _is_wildcard_subdomain(token: str) -> bool:
     return host.startswith("*.")
 
 
+def _score_frame_ancestors(frame_ancestors: list[str]) -> Outcome:
+    max_points = 15
+    values = [source.lower() for source in frame_ancestors]
+    if not values:
+        return Outcome(
+            FRAMING_LABEL, 0, max_points, "medium", "framing.invalid",
+            "The frame-ancestors directive is empty.",
+            "The browser ignores an empty frame-ancestors value.",
+        )
+    if any(value == "*" or value in ("http:", "https:", "data:") for value in values):
+        return Outcome(
+            FRAMING_LABEL, 0, max_points, "medium", "framing.invalid",
+            "frame-ancestors allows any site.",
+            "A wildcard or scheme source lets any site frame this page.",
+        )
+    if any(_is_wildcard_subdomain(value) for value in values):
+        return Outcome(
+            FRAMING_LABEL, 7, max_points, "medium", "framing.weak",
+            "frame-ancestors allows a wildcard subdomain.",
+            "Any subdomain of a domain can frame this page.",
+        )
+    if "'none'" in values or "'self'" in values or any(
+        _is_exact_host(value) for value in values
+    ):
+        return Outcome(FRAMING_LABEL, max_points, max_points, "medium")
+    return Outcome(
+        FRAMING_LABEL, 0, max_points, "medium", "framing.invalid",
+        "frame-ancestors has no usable value.",
+        "The value does not block framing in a way this rubric accepts.",
+    )
+
+
 def evaluate_framing(headers: dict[str, list[str]]) -> Outcome:
     """Score framing protection: 15 full, 7 partial, 0 zero."""
     max_points = 15
-    csp_value = _first(headers, CSP_HEADER)
-    directives = parse_csp_directives(csp_value) if csp_value else {}
-    frame_ancestors = directives.get("frame-ancestors")
+    frame_ancestors = []
+    for policy in enforced_csp_policies(headers):
+        directives = parse_csp_directives(policy)
+        if "frame-ancestors" in directives:
+            frame_ancestors.append(directives["frame-ancestors"])
 
-    if frame_ancestors is not None:
-        values = [source.lower() for source in frame_ancestors]
-        if not values:
-            return Outcome(
-                FRAMING_LABEL, 0, max_points, "medium", "framing.invalid",
-                "The frame-ancestors directive is empty.",
-                "The browser ignores an empty frame-ancestors value.",
-            )
-        if any(value == "*" or value in ("http:", "https:", "data:") for value in values):
-            return Outcome(
-                FRAMING_LABEL, 0, max_points, "medium", "framing.invalid",
-                "frame-ancestors allows any site.",
-                "A wildcard or scheme source lets any site frame this page.",
-            )
-        if any(_is_wildcard_subdomain(value) for value in values):
-            return Outcome(
-                FRAMING_LABEL, 7, max_points, "medium", "framing.weak",
-                "frame-ancestors allows a wildcard subdomain.",
-                "Any subdomain of a domain can frame this page.",
-            )
-        if "'none'" in values or "'self'" in values or any(
-            _is_exact_host(value) for value in values
-        ):
-            return Outcome(FRAMING_LABEL, max_points, max_points, "medium")
-        return Outcome(
-            FRAMING_LABEL, 0, max_points, "medium", "framing.invalid",
-            "frame-ancestors has no usable value.",
-            "The value does not block framing in a way this rubric accepts.",
-        )
+    if frame_ancestors:
+        outcomes = [_score_frame_ancestors(values) for values in frame_ancestors]
+        return max(outcomes, key=lambda outcome: outcome.points)
 
     xfo = _first(headers, XFO_HEADER)
     if xfo is None:

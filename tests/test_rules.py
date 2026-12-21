@@ -180,6 +180,71 @@ def test_csp_strict_dynamic_without_nonce_does_not_ignore_scheme():
     assert result["score"] == 70
 
 
+STRICT_CSP = "default-src 'self'; object-src 'none'"
+LOOSE_CSP = "script-src * 'unsafe-eval'; object-src https:"
+
+
+def csp_pair(first, second):
+    headers = strong(**{"Content-Security-Policy": None})
+    pairs = list(headers.items())
+    pairs.append(("Content-Security-Policy", first))
+    pairs.append(("Content-Security-Policy", second))
+    return assess(pairs)
+
+
+def test_csp_strict_then_loose_header_blocks_weaknesses():
+    result = csp_pair(STRICT_CSP, LOOSE_CSP)
+    assert result["score"] == 100
+    assert result["findings"] == []
+
+
+def test_csp_loose_then_strict_header_blocks_weaknesses():
+    result = csp_pair(LOOSE_CSP, STRICT_CSP)
+    assert result["score"] == 100
+    assert result["findings"] == []
+
+
+def test_csp_comma_separated_policies_strict_then_loose():
+    result = csp_result(f"{STRICT_CSP}, {LOOSE_CSP}")
+    assert result["score"] == 100
+
+
+def test_csp_comma_separated_policies_loose_then_strict():
+    result = csp_result(f"{LOOSE_CSP}, {STRICT_CSP}")
+    assert result["score"] == 100
+
+
+def test_csp_each_policy_can_block_a_different_weakness():
+    first = "script-src 'self' 'unsafe-eval'; object-src 'none'"
+    second = "script-src 'self'; object-src https:"
+    result = csp_pair(first, second)
+    assert result["score"] == 100
+
+
+def test_csp_all_loose_policies_still_zero():
+    result = csp_pair(LOOSE_CSP, "script-src https: 'unsafe-eval'; object-src data:")
+    assert ids(result) == ["csp.unsafe_script_sources"]
+    assert result["score"] == 70
+
+
+def test_csp_report_only_policy_is_ignored_when_enforced_is_strong():
+    headers = strong(**{"Content-Security-Policy": STRICT_CSP})
+    headers["Content-Security-Policy-Report-Only"] = LOOSE_CSP
+    assert assess(headers)["score"] == 100
+
+
+def test_csp_report_only_policy_does_not_hide_enforced_weakness():
+    headers = strong(
+        **{
+            "Content-Security-Policy": LOOSE_CSP,
+            "Content-Security-Policy-Report-Only": STRICT_CSP,
+        }
+    )
+    result = assess(headers)
+    assert ids(result) == ["csp.unsafe_script_sources"]
+    assert result["score"] == 70
+
+
 # Strict-Transport-Security
 
 
@@ -284,6 +349,15 @@ def test_frame_ancestors_wildcard_is_zero_and_overrides_xfo():
     result = framing_result(csp="frame-ancestors *", xfo="DENY")
     assert ids(result) == ["framing.invalid"]
     assert result["score"] == 85
+
+
+def test_frame_ancestors_uses_strictest_policy():
+    headers = strong(**{"Content-Security-Policy": None, "X-Frame-Options": None})
+    pairs = list(headers.items()) + [
+        ("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors *"),
+        ("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'"),
+    ]
+    assert assess(pairs)["score"] == 100
 
 
 # X-Content-Type-Options
