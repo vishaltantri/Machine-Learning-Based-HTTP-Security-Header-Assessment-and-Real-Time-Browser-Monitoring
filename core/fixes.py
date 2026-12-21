@@ -1,14 +1,22 @@
 """Fix suggestions for every zero or partial finding."""
 
 CSP_WARNING = (
+    "Replace any existing Content-Security-Policy line, do not add a second one. "
     "Test a new CSP in report-only mode first. A wrong policy can break the site."
 )
 HSTS_WARNING = (
+    "Replace any existing Strict-Transport-Security line, do not add a second one. "
     "Browsers remember HSTS for the max-age time. Test with a short max-age first."
 )
-GENERAL_WARNING = "Reload the server and check the site after the change."
+GENERAL_WARNING = (
+    "Replace any existing header line, do not add a second one. "
+    "Reload the server and check the site after the change."
+)
 
 CSP_VALUE = "default-src 'self'; object-src 'none'; base-uri 'self'"
+FRAMING_CSP_VALUE = (
+    "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+)
 HSTS_VALUE = "max-age=31536000; includeSubDomains"
 REFERRER_VALUE = "strict-origin-when-cross-origin"
 PERMISSIONS_VALUE = "geolocation=(), camera=(), microphone=()"
@@ -30,10 +38,11 @@ def _express_csp_strong() -> str:
     )
 
 
-def _express_frame_ancestors() -> str:
+def _express_csp_with_frame_ancestors() -> str:
     return (
         "app.use(helmet.contentSecurityPolicy({ directives: { "
-        "frameAncestors: [\"'none'\"] } }));"
+        "defaultSrc: [\"'self'\"], objectSrc: [\"'none'\"], "
+        "baseUri: [\"'self'\"], frameAncestors: [\"'none'\"] } }));"
     )
 
 
@@ -72,28 +81,12 @@ def _framing_deny_fix() -> dict:
     )
 
 
-def _framing_ancestors_fix() -> dict:
+def _framing_csp_fix() -> dict:
     return _fix(
-        _nginx("Content-Security-Policy", "frame-ancestors 'none'"),
-        _apache("Content-Security-Policy", "frame-ancestors 'none'"),
-        _express_frame_ancestors(),
-        "Merge this directive into your existing CSP. "
-        "Test a new CSP in report-only mode first. A wrong policy can break the site.",
-    )
-
-
-def _framing_invalid_fix() -> dict:
-    return _fix(
-        _nginx("Content-Security-Policy", "frame-ancestors 'none'")
-        + "\n"
-        + _nginx("X-Frame-Options", "DENY"),
-        _apache("Content-Security-Policy", "frame-ancestors 'none'")
-        + "\n"
-        + _apache("X-Frame-Options", "DENY"),
-        'app.use(helmet.frameguard({ action: "deny" }));\n'
-        + _express_frame_ancestors(),
-        "Remove the old framing value. "
-        "Test a new CSP in report-only mode first. A wrong policy can break the site.",
+        _nginx("Content-Security-Policy", FRAMING_CSP_VALUE),
+        _apache("Content-Security-Policy", FRAMING_CSP_VALUE),
+        _express_csp_with_frame_ancestors(),
+        CSP_WARNING,
     )
 
 
@@ -120,6 +113,7 @@ def _permissions_fix() -> dict:
         "app.use((req, res, next) => { "
         f'res.setHeader("Permissions-Policy", "{PERMISSIONS_VALUE}"); '
         "next(); });",
+        "Replace any existing Permissions-Policy line, do not add a second one. "
         "Check that the listed features are not needed by the site.",
     )
 
@@ -127,8 +121,9 @@ def _permissions_fix() -> dict:
 FIXES = {
     "csp.missing": _csp_fix(),
     "csp.report_only": _csp_fix(
-        "An enforced policy must use Content-Security-Policy, not the report-only "
-        "header. Test the policy in report-only mode first. A wrong policy can break the site."
+        "Replace the report-only header with an enforced Content-Security-Policy "
+        "line, do not add a second header. Test the policy in report-only mode "
+        "first. A wrong policy can break the site."
     ),
     "csp.no_script_directive": _csp_fix(),
     "csp.unsafe_script_sources": _csp_fix(),
@@ -138,8 +133,8 @@ FIXES = {
     "hsts.zero_max_age": _hsts_fix(),
     "hsts.short_max_age": _hsts_fix(),
     "framing.missing": _framing_deny_fix(),
-    "framing.weak": _framing_ancestors_fix(),
-    "framing.invalid": _framing_invalid_fix(),
+    "framing.weak": _framing_csp_fix(),
+    "framing.invalid": _framing_csp_fix(),
     "xcto.missing": _xcto_fix(),
     "xcto.invalid": _xcto_fix(),
     "referrer_policy.missing": _referrer_fix(),

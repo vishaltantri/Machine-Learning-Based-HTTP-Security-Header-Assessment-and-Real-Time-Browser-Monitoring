@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from core.fixes import FIXES, add_fixes, get_fix
@@ -115,14 +117,28 @@ CLAIMED_HEADERS = {
     "permissions_policy": ["Permissions-Policy"],
 }
 
+HEADER_RUBRIC_PREFIX = {
+    "Content-Security-Policy": "csp",
+    "Strict-Transport-Security": "hsts",
+    "X-Frame-Options": "framing",
+    "X-Content-Type-Options": "xcto",
+    "Referrer-Policy": "referrer_policy",
+    "Permissions-Policy": "permissions_policy",
+}
+
+NGINX_LINE = re.compile(r'^add_header (\S+) "(.*)" always;$')
+APACHE_LINE = re.compile(r'^Header always set (\S+) "(.*)"$')
+
+
+def ids(result):
+    return [finding["id"] for finding in result["findings"]]
+
 
 def claimed_headers(finding_id):
     if finding_id == "framing.missing":
         return ["X-Frame-Options"]
-    if finding_id == "framing.weak":
+    if finding_id in ("framing.weak", "framing.invalid"):
         return ["Content-Security-Policy"]
-    if finding_id == "framing.invalid":
-        return ["Content-Security-Policy", "X-Frame-Options"]
     for prefix, headers in CLAIMED_HEADERS.items():
         if finding_id.startswith(prefix + "."):
             return headers
@@ -130,14 +146,14 @@ def claimed_headers(finding_id):
 
 
 def claimed_express(finding_id):
-    if finding_id.startswith("csp.") or finding_id == "framing.weak":
+    if finding_id.startswith("csp."):
         return "helmet.contentSecurityPolicy"
     if finding_id.startswith("hsts."):
         return "helmet.hsts"
     if finding_id == "framing.missing":
         return "helmet.frameguard"
-    if finding_id == "framing.invalid":
-        return "helmet.frameguard"
+    if finding_id in ("framing.weak", "framing.invalid"):
+        return "helmet.contentSecurityPolicy"
     if finding_id.startswith("xcto."):
         return "helmet.noSniff"
     if finding_id.startswith("referrer_policy."):
@@ -145,6 +161,16 @@ def claimed_express(finding_id):
     if finding_id.startswith("permissions_policy."):
         return 'setHeader("Permissions-Policy"'
     raise AssertionError(f"No claimed express call for {finding_id}")
+
+
+def replace_or_add(headers, header, value):
+    updated = {
+        name: existing
+        for name, existing in headers.items()
+        if name.lower() != header.lower()
+    }
+    updated[header] = value
+    return updated
 
 
 def test_every_rule_finding_has_a_case():
@@ -155,7 +181,7 @@ def test_every_rule_finding_has_a_case():
 @pytest.mark.parametrize("finding_id, headers", CASES)
 def test_every_zero_or_partial_finding_gets_a_fix(finding_id, headers):
     result = assess(headers)
-    assert finding_id in [finding["id"] for finding in result["findings"]]
+    assert finding_id in ids(result)
     fixed = add_fixes(result)
     for finding in fixed["findings"]:
         fix = finding["fix"]
@@ -185,6 +211,36 @@ def test_snippets_set_the_header_they_claim(finding_id, headers):
     assert claimed_express(finding_id) in fix["express"]
 
 
+@pytest.mark.parametrize("finding_id, headers", CASES)
+def test_applying_the_fix_gives_that_header_full_points(finding_id, headers):
+    fix = get_fix(finding_id)
+    nginx_match = NGINX_LINE.match(fix["nginx"])
+    assert nginx_match, fix["nginx"]
+    header, value = nginx_match.group(1), nginx_match.group(2)
+
+    apache_match = APACHE_LINE.match(fix["apache"])
+    assert apache_match, fix["apache"]
+    assert apache_match.group(1) == header
+    assert apache_match.group(2) == value
+
+    # A real server replaces an existing header line, or adds it if missing.
+    applied = replace_or_add(headers, header, value)
+    result = assess(applied)
+    assert finding_id not in ids(result)
+    prefix = HEADER_RUBRIC_PREFIX[header]
+    assert not any(
+        finding["id"].startswith(prefix + ".") for finding in result["findings"]
+    ), result["findings"]
+    assert result["score"] == 100
+
+
+@pytest.mark.parametrize("finding_id", sorted(FIXES))
+def test_fix_warning_says_replace_not_add(finding_id):
+    warning = FIXES[finding_id]["warning"].lower()
+    assert "replace" in warning
+    assert "do not add a second" in warning
+
+
 def test_snippet_values_are_strong():
     assert "default-src 'self'" in FIXES["csp.missing"]["nginx"]
     assert "object-src 'none'" in FIXES["csp.missing"]["nginx"]
@@ -206,8 +262,10 @@ def test_csp_fix_warns_about_report_only(finding_id):
     assert "report-only" in FIXES[finding_id]["warning"].lower()
 
 
-def test_framing_invalid_fix_sets_frame_ancestors_none():
-    fix = FIXES["framing.invalid"]
-    assert "frame-ancestors 'none'" in fix["nginx"]
-    assert "frame-ancestors 'none'" in fix["apache"]
-    assert "frameAncestors" in fix["express"]
+def test_frame_ancestors_fixes_set_full_csp_with_none():
+    for finding_id in ("framing.weak", "framing.invalid"):
+        fix = FIXES[finding_id]
+        assert "frame-ancestors 'none'" in fix["nginx"]
+        assert "default-src 'self'" in fix["nginx"]
+        assert "frame-ancestors 'none'" in fix["apache"]
+        assert "frameAncestors" in fix["express"]
