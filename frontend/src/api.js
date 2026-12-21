@@ -67,3 +67,25 @@ export function analyzeHeaders({ hostname, headers, cookies }) {
 export function getAssessment(id) {
   return request(`/assessments/${encodeURIComponent(id)}`);
 }
+
+export function getStats() {
+  return request("/stats");
+}
+
+export function getDataset({
+  source,
+  class: scoreClass,
+  limit = 50,
+  offset = 0,
+} = {}) {
+  const params = new URLSearchParams();
+  if (source) {
+    params.set("source", source);
+  }
+  if (scoreClass) {
+    params.set("class", scoreClass);
+  }
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  return request(`/dataset?${params.toString()}`);
+}
