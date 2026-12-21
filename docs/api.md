@@ -5,7 +5,7 @@ This file is the contract between the backend, the React app and the Chrome exte
 ## Conventions
 
 - Base URL (development): `http://127.0.0.1:8000`.
-- All requests and responses use JSON, except `GET /dataset`, which also uses JSON.
+- All requests and responses use JSON.
 - Timestamps are UTC in ISO 8601 format, for example `2026-12-21T12:00:00Z`.
 - Scores come only from `core/`. No client recalculates a score.
 - Never send or store cookie values, full URLs (with path or query) or page content. Reports keep only `hostname`, cookie names and cookie flags.
@@ -19,13 +19,28 @@ This file is the contract between the backend, the React app and the Chrome exte
 | `needs_review` | Needs review | 40 to 69 |
 | `weak` | Weak | 0 to 39 |
 
+### Scoring rubric
+
+`points_lost` comes from this rubric. Partial marks apply when a header is present but weak.
+
+| Header | Max points | Full marks | Partial marks | Zero |
+| --- | --- | --- | --- | --- |
+| Content-Security-Policy | 30 | 30: restricts scripts, no unsafe sources, blocks objects | 15: present with one weakness | 0: missing, report-only, or allows any script |
+| Strict-Transport-Security | 25 | 25: max-age of one year or more | 10: shorter max-age | 0: missing or max-age=0 |
+| Framing protection | 15 | 15: XFO DENY or SAMEORIGIN, or a strict CSP frame-ancestors | 7: obsolete or odd value | 0: neither |
+| X-Content-Type-Options | 10 | 10: nosniff | None | 0: anything else |
+| Referrer-Policy | 10 | 10: no-referrer, same-origin, strict-origin, strict-origin-when-cross-origin | 5: other safe-ish values | 0: missing or unsafe-url |
+| Permissions-Policy | 10 | 10: present and restricts features | 5: present but permissive | 0: missing |
+
+`score` is 100 minus the sum of `points_lost`. `class` follows the score classes above. Cookie findings have `points_lost: 0` and do not change the score.
+
 ### Assessment object
 
 Every full report has this shape:
 
 ```json
 {
-  "id": 42,
+  "id": 7,
   "created_at": "2026-12-21T12:00:00Z",
   "source": "scan",
   "hostname": "example.com",
@@ -89,7 +104,8 @@ Every full report has this shape:
 
 Notes:
 
-- `source` is `"scan"` (from `POST /scan`) or `"manual"` (from `POST /analyze`).
+- `source` is `"scan"` (from `POST /scan`), or `"manual"` or `"extension"` (from `POST /analyze`).
+- `id` is `null` for `"extension"` assessments. Extension checks are not saved, so browsing history is never stored.
 - `hostname` is `null` when the client did not supply one to `POST /analyze`.
 - `points_lost` is `0` for cookie findings. Cookie findings do not change the score.
 - `findings` is empty when all checks pass.
@@ -115,23 +131,28 @@ All errors use this shape:
 | HTTP status | Code | When |
 | --- | --- | --- |
 | 400 | `invalid_url` | URL syntax is wrong, or scheme is not HTTP or HTTPS |
-| 403 | `blocked_address` | Target or a redirect target is a private, local, or link-local address, or the port is not 80 or 443 |
+| 403 | `blocked_address` | Target or a redirect target is a private, local or link-local address, or uses a port other than 80 or 443 (except the exact development demo address) |
 | 404 | `not_found` | Assessment id does not exist |
 | 409 | `too_many_redirects` | More than 5 redirects |
 | 422 | `validation_error` | Request body does not match the schema |
-| 502 | `fetch_failed` | Target did not answer, or DNS failed |
+| 502 | `fetch_failed` | Target did not answer on port 80 or port 443, or DNS failed |
+| 502 | `tls_error` | TLS handshake failed, or the certificate is invalid, expired or for another hostname |
+| 502 | `bad_status` | The final response status is not 2xx |
 | 504 | `timeout` | Fetch timed out |
+
+`tls_error` and `bad_status` are error results only. The API does not score or save a report for either one.
 
 ## Endpoints
 
 ### POST /analyze
 
-Assesses supplied security headers and cookie flags. The result is saved and returned.
+Assesses supplied security headers and cookie flags. A `manual` result is saved and returned. An `extension` result is returned with `id: null` and is not saved.
 
 Request:
 
 ```json
 {
+  "source": "manual",
   "hostname": "example.com",
   "headers": [
     ["Strict-Transport-Security", "max-age=31536000; includeSubDomains"],
@@ -154,11 +175,12 @@ Request fields:
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
+| `source` | `manual` or `extension` | no | Default `manual`. `extension` results are not saved |
 | `hostname` | string or null | no | Hostname only, no scheme, path or port |
 | `headers` | array of `[name, value]` pairs | yes | Repeated header names are allowed. Can be empty |
 | `cookies` | array of cookie flag objects | no | Default `[]`. Objects have `name`, `secure`, `http_only`, `same_site` only. Do not send values |
 
-Response `200 OK`: an [assessment object](#assessment-object) with `source: "manual"`, `redirects: []` and `tls: null`.
+Response `200 OK`: an [assessment object](#assessment-object) with `source: "manual"`, an `id`, `redirects: []` and `tls: null`.
 
 ```json
 {
@@ -193,7 +215,7 @@ Response `200 OK`: an [assessment object](#assessment-object) with `source: "man
       "fix": {
         "nginx": "add_header Permissions-Policy \"geolocation=(), camera=(), microphone=()\" always;",
         "apache": "Header always set Permissions-Policy \"geolocation=(), camera=(), microphone=()\"",
-        "express": "app.use(helmet.permittedCrossDomainPolicies());",
+        "express": "app.use((req, res, next) => { res.setHeader(\"Permissions-Policy\", \"geolocation=(), camera=(), microphone=()\"); next(); });",
         "warning": "Check that the listed features are not needed by the site."
       }
     }
@@ -212,18 +234,69 @@ Response `200 OK`: an [assessment object](#assessment-object) with `source: "man
 }
 ```
 
+Extension request:
+
+```json
+{
+  "source": "extension",
+  "hostname": "example.com",
+  "headers": [
+    ["Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'self'"],
+    ["Strict-Transport-Security", "max-age=31536000; includeSubDomains"],
+    ["X-Frame-Options", "DENY"],
+    ["X-Content-Type-Options", "nosniff"],
+    ["Referrer-Policy", "strict-origin-when-cross-origin"],
+    ["Permissions-Policy", "geolocation=(), camera=(), microphone=()"]
+  ],
+  "cookies": [
+    {
+      "name": "session",
+      "secure": true,
+      "http_only": false,
+      "same_site": null
+    }
+  ]
+}
+```
+
+Response `200 OK`: an [assessment object](#assessment-object) with `id: null` and `source: "extension"`. Cookie findings do not change the score.
+
+```json
+{
+  "id": null,
+  "created_at": "2026-12-21T12:00:00Z",
+  "source": "extension",
+  "hostname": "example.com",
+  "score": 100,
+  "class": "good",
+  "findings": [],
+  "cookies": [
+    {
+      "name": "session",
+      "secure": true,
+      "http_only": false,
+      "same_site": null,
+      "findings": ["missing_http_only", "missing_same_site"]
+    }
+  ],
+  "redirects": [],
+  "tls": null
+}
+```
+
 ### POST /scan
 
 Fetch a URL and assess it. The fetcher starts from `http://` on port 80, records every redirect hop, checks the final HTTPS certificate, and saves the report.
 
 Safety rules for the fetcher:
 
-- Only HTTP and HTTPS, only ports 80 and 443.
-- Block local, private, and link-local addresses on every hop.
+- Only HTTP and HTTPS.
+- Use port 80 and port 443, except for the exact development demo address. That address is allowed only by a development-only setting.
+- Start at `http://` on port 80. If port 80 does not answer, try `https://` on port 443.
+- Block local, private and link-local addresses on every hop.
 - Connect to the address that was checked.
 - Stop after 5 redirects.
 - Set a request timeout.
-- The demo server address is allowed only by a development-only setting.
 
 Request:
 
@@ -233,7 +306,7 @@ Request:
 }
 ```
 
-`url` may be a bare hostname, or a URL with `http://` or `https://`. The server always starts at `http://` with the given hostname and default port 80, as the plan requires. Any path or query in the request is ignored. The server does not return or store paths or query strings.
+`url` may be a bare hostname, or a URL with `http://` or `https://`. The server keeps the port only for the exact development demo address. All other targets use port 80 first; if port 80 does not answer, the server tries `https://` on port 443. When that happens, `redirects` starts with the HTTPS hop on port 443. Any path or query in the request is ignored. The server does not return or store paths or query strings.
 
 Response `200 OK`: an [assessment object](#assessment-object) with `source: "scan"`.
 
@@ -270,7 +343,7 @@ Response `200 OK`: an [assessment object](#assessment-object) with `source: "sca
       "fix": {
         "nginx": "add_header Permissions-Policy \"geolocation=(), camera=(), microphone=()\" always;",
         "apache": "Header always set Permissions-Policy \"geolocation=(), camera=(), microphone=()\"",
-        "express": "app.use(helmet.permittedCrossDomainPolicies());",
+        "express": "app.use((req, res, next) => { res.setHeader(\"Permissions-Policy\", \"geolocation=(), camera=(), microphone=()\"); next(); });",
         "warning": "Check that the listed features are not needed by the site."
       }
     }
@@ -315,6 +388,8 @@ Response `200 OK`: an [assessment object](#assessment-object) with `source: "sca
 }
 ```
 
+If the certificate is invalid or expired, the API returns `tls_error`. If the final response is not 2xx, it returns `bad_status`. In both cases the API returns no report.
+
 Errors: see the [error object](#error-object) table. Example `403`:
 
 ```json
@@ -328,7 +403,7 @@ Errors: see the [error object](#error-object) table. Example `403`:
 
 ### GET /assessments/{id}
 
-Return one saved report.
+Return one saved report. Only saved reports can be fetched. Extension checks are never saved.
 
 Response `200 OK`: an [assessment object](#assessment-object).
 
@@ -338,12 +413,75 @@ Response `200 OK`: an [assessment object](#assessment-object).
   "created_at": "2026-12-21T12:00:00Z",
   "source": "scan",
   "hostname": "example.com",
-  "score": 100,
-  "class": "good",
-  "findings": [],
-  "cookies": [],
-  "redirects": [],
-  "tls": null
+  "score": 60,
+  "class": "needs_review",
+  "findings": [
+    {
+      "id": "csp.missing",
+      "header": "Content-Security-Policy",
+      "severity": "high",
+      "points_lost": 30,
+      "message": "Content-Security-Policy is missing.",
+      "reason": "Without a CSP, browsers allow scripts from any source.",
+      "fix": {
+        "nginx": "add_header Content-Security-Policy \"default-src 'self'; object-src 'none'; base-uri 'self'\" always;",
+        "apache": "Header always set Content-Security-Policy \"default-src 'self'; object-src 'none'; base-uri 'self'\"",
+        "express": "app.use(helmet.contentSecurityPolicy({ directives: { defaultSrc: [\"'self'\"], objectSrc: [\"'none'\"], baseUri: [\"'self'\"] } }));",
+        "warning": "Test a new CSP in report-only mode first. A wrong policy can break the site."
+      }
+    },
+    {
+      "id": "permissions_policy.missing",
+      "header": "Permissions-Policy",
+      "severity": "low",
+      "points_lost": 10,
+      "message": "Permissions-Policy is missing.",
+      "reason": "Without a policy, the browser allows features like camera and geolocation unless the page limits them.",
+      "fix": {
+        "nginx": "add_header Permissions-Policy \"geolocation=(), camera=(), microphone=()\" always;",
+        "apache": "Header always set Permissions-Policy \"geolocation=(), camera=(), microphone=()\"",
+        "express": "app.use((req, res, next) => { res.setHeader(\"Permissions-Policy\", \"geolocation=(), camera=(), microphone=()\"); next(); });",
+        "warning": "Check that the listed features are not needed by the site."
+      }
+    }
+  ],
+  "cookies": [
+    {
+      "name": "session",
+      "secure": true,
+      "http_only": true,
+      "same_site": "Lax",
+      "findings": []
+    }
+  ],
+  "redirects": [
+    {
+      "hop": 1,
+      "scheme": "http",
+      "host": "example.com",
+      "port": 80,
+      "status": 301,
+      "location_scheme": "https",
+      "location_host": "example.com"
+    },
+    {
+      "hop": 2,
+      "scheme": "https",
+      "host": "example.com",
+      "port": 443,
+      "status": 200,
+      "location_scheme": null,
+      "location_host": null
+    }
+  ],
+  "tls": {
+    "version": "TLSv1.3",
+    "issuer": "Let's Encrypt",
+    "subject": "example.com",
+    "valid_from": "2026-11-01T00:00:00Z",
+    "valid_until": "2027-01-30T00:00:00Z",
+    "days_until_expiry": 40
+  }
 }
 ```
 
@@ -423,15 +561,17 @@ Response `200 OK`:
     "coresec": {
       "rows": 526
     },
-    "unique_domains": 896
+    "unique_domains": 874
   }
 }
 ```
 
 Notes:
 
-- `header_presence` values are fractions from 0 to 1, based on saved `scan` assessments.
+- `assessments` counts saved reports only. Extension checks are not saved, so they are not counted.
+- `header_presence` values are fractions from 0 to 1 and count saved mini study scans only. Demo scans, manual checks and extension checks are not counted.
 - `study.by_group` totals count scans from the saved mini study. Failed scans stay in `failed` and are not replaced with made-up values.
+- `dataset.unique_domains` counts each hostname once after removing domains that appear in both datasets. It is smaller than the sum of the two row counts.
 - All counts are real database values. The numbers above are examples only.
 
 ### GET /dataset
@@ -443,7 +583,7 @@ Query parameters:
 | Name | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `source` | `dirfast` or `coresec` | all | Filter by dataset |
-| `class` | `good`, `needs_review` or `weak` | all | Filter by rubric class. CoreSec rows have no rubric class, so they are excluded when this is set |
+| `class` | `good`, `needs_review` or `weak` | all | Filter by our rubric class |
 | `limit` | integer, 1 to 200 | 50 | Page size |
 | `offset` | integer, 0 or more | 0 | Rows to skip |
 
@@ -451,15 +591,15 @@ Response `200 OK`:
 
 ```json
 {
-  "total": 896,
+  "total": 874,
   "limit": 50,
   "offset": 0,
   "items": [
     {
       "domain": "example.edu",
       "source": "dirfast",
-      "measured_on": "2026-12-14",
-      "score": 62,
+      "measured_on": "2026-12-21",
+      "score": 45,
       "class": "needs_review",
       "dataset_grade": "B",
       "headers": {
@@ -470,6 +610,22 @@ Response `200 OK`:
         "Referrer-Policy": "strict-origin-when-cross-origin",
         "Permissions-Policy": null
       }
+    },
+    {
+      "domain": "example.gov.in",
+      "source": "coresec",
+      "measured_on": "2026-12-14",
+      "score": 25,
+      "class": "weak",
+      "dataset_grade": null,
+      "headers": {
+        "Content-Security-Policy": null,
+        "Strict-Transport-Security": null,
+        "X-Frame-Options": "SAMEORIGIN",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": null,
+        "Permissions-Policy": null
+      }
     }
   ]
 }
@@ -478,8 +634,8 @@ Response `200 OK`:
 Notes:
 
 - `domain` is a hostname only. No full URLs.
-- `score` and `class` are our rubric values. They are `null` when a row has no header values to score.
-- `dataset_grade` is the grade from the source dataset, or `null` when the dataset has no labels (CoreSec has no labels).
+- `score` and `class` are our rubric values for rows from both datasets.
+- `dataset_grade` is the grade from the source dataset, or `null` when the dataset has no labels. CoreSec rows get our `score` and `class` and a `null` `dataset_grade`.
 - `headers` shows only the six security headers. A missing header is `null`.
 
 Error `422` example:
