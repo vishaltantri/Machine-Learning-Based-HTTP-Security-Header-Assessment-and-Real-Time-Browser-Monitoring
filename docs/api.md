@@ -21,16 +21,39 @@ This file is the contract between the backend, the React app and the Chrome exte
 
 ### Scoring rubric
 
-`points_lost` comes from this rubric. Partial marks apply when a header is present but weak.
+`points_lost` comes from this rubric.
 
 | Header | Max points | Full marks | Partial marks | Zero |
 | --- | --- | --- | --- | --- |
-| Content-Security-Policy | 30 | 30: restricts scripts, no unsafe sources, blocks objects | 15: present with one weakness | 0: missing, report-only, or allows any script |
-| Strict-Transport-Security | 25 | 25: max-age of one year or more | 10: shorter max-age | 0: missing or max-age=0 |
-| Framing protection | 15 | 15: XFO DENY or SAMEORIGIN, or a strict CSP frame-ancestors | 7: obsolete or odd value | 0: neither |
+| Content-Security-Policy | 30 | 30: scripts restricted, no 'unsafe-eval', objects blocked | 15: one weakness | 0: missing, report-only, unsafe script sources, or no script directive |
+| Strict-Transport-Security | 25 | 25: max-age >= 31536000 | 10: max-age 1 to 31535999 | 0: missing, 0 or unreadable |
+| Framing protection | 15 | 15: frame-ancestors 'none', 'self' or exact hosts, or XFO DENY/SAMEORIGIN | 7: a wildcard subdomain in frame-ancestors | 0: anything else, including * and ALLOW-FROM |
 | X-Content-Type-Options | 10 | 10: nosniff | None | 0: anything else |
-| Referrer-Policy | 10 | 10: no-referrer, same-origin, strict-origin, strict-origin-when-cross-origin | 5: other safe-ish values | 0: missing or unsafe-url |
-| Permissions-Policy | 10 | 10: present and restricts features | 5: present but permissive | 0: missing |
+| Referrer-Policy | 10 | 10: no-referrer, same-origin, strict-origin, strict-origin-when-cross-origin | 5: origin, origin-when-cross-origin, no-referrer-when-downgrade | 0: missing, unsafe-url or unrecognised |
+| Permissions-Policy | 10 | 10: restricts at least one feature with () or (self), none set to * | 5: present but does not meet Full | 0: missing or unreadable |
+
+Rules:
+
+- CSP (script-src, falling back to default-src):
+  - Zero: missing, report-only, neither directive, or scripts allow `*`, `http:`, `https:`, `data:`, or `'unsafe-inline'` without a nonce or hash.
+  - Partial: not zero, but has `'unsafe-eval'`, or objects are not blocked.
+  - Full: neither problem.
+  - With `'strict-dynamic'` plus a nonce or hash, ignore host sources, scheme sources and `'unsafe-inline'`.
+- HSTS:
+  - Full: max-age >= 31536000. Partial: 1 to 31535999.
+  - Zero: missing, 0 or unreadable.
+- Framing (frame-ancestors overrides X-Frame-Options):
+  - Full: `'none'`, `'self'`, exact hosts, or XFO DENY/SAMEORIGIN.
+  - Partial: a wildcard subdomain in frame-ancestors.
+  - Zero: anything else, including `*` and ALLOW-FROM.
+- Referrer-Policy (use the last recognised value):
+  - Full: no-referrer, same-origin, strict-origin, strict-origin-when-cross-origin.
+  - Partial: origin, origin-when-cross-origin, no-referrer-when-downgrade.
+  - Zero: missing, unsafe-url or unrecognised.
+- Permissions-Policy:
+  - Full: restricts at least one feature with () or (self), none set to *.
+  - Partial: present but does not meet Full.
+  - Zero: missing or unreadable.
 
 `score` is 100 minus the sum of `points_lost`. `class` follows the score classes above. Cookie findings have `points_lost: 0` and do not change the score.
 
