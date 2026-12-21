@@ -25,6 +25,9 @@ DB_PATH_ENV = "HEADERGUARD_DB"
 PORT_ENV = "HEADERGUARD_PORT"
 ALLOWED_ORIGINS_ENV = "HEADERGUARD_ALLOWED_ORIGINS"
 DEFAULT_WEB_ORIGIN = "http://127.0.0.1:5173"
+EXTENSION_ID = "odhcdmcnhfhnomjeiaoiaimdooghjlii"
+EXTENSION_ORIGIN = f"chrome-extension://{EXTENSION_ID}"
+DEFAULT_ALLOWED_ORIGINS = (DEFAULT_WEB_ORIGIN, EXTENSION_ORIGIN)
 
 FETCH_ERROR_STATUS = {
     "invalid_url": 400,
@@ -62,7 +65,7 @@ def allowed_origins_from_env() -> list[str]:
     """Return allowed browser origins. A wildcard is never allowed."""
     raw = os.environ.get(ALLOWED_ORIGINS_ENV)
     if not raw:
-        return [DEFAULT_WEB_ORIGIN]
+        return list(DEFAULT_ALLOWED_ORIGINS)
     origins: list[str] = []
     for item in raw.split(","):
         origin = item.strip().rstrip("/")
@@ -70,7 +73,7 @@ def allowed_origins_from_env() -> list[str]:
             continue
         if origin not in origins:
             origins.append(origin)
-    return origins or [DEFAULT_WEB_ORIGIN]
+    return origins or list(DEFAULT_ALLOWED_ORIGINS)
 
 
 def _clean_allowed_origins(origins) -> list[str]:

@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "HeaderGuard",
+  "version": "0.1.0",
+  "description": "Checks HTTP security headers for the current page and shows findings and fixes.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtXR9hRpqCud437hBDTb4W1vhwZUFTrCstYP63oczmhSj81f+P8TcTPfurdHbGeoQgd1lo9S5Fqcq+hgqFvnXBfIjBaUxQZ9RXR16sAPEnogHMhma7IvzOTi8GP8ffWZBqSh/OSrkLTBYEcro1GsurfpD77oEEomb7cDosSFfkrBtan5GFvPzXc85RdtL5rHjQ/5ztaj9LjOnf5Q30NtCCrSi3W19ShmLZWKkqpYMMr9vcXjlJzM0o1EPf7wvx5Y8GWtnSxtD0X1vxQZjeZBXSbfMi3R+zqi/CpwCEE/xEc+BrnuiaNXxc3MjxVgLQy6GOV8Yb3EyGAB+v9exabIc0wIDAQAB",
+  "permissions": [
+    "webRequest",
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "HeaderGuard",
+    "default_popup": "popup.html"
+  }
+}

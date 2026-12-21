@@ -15,6 +15,7 @@ from backend.fetcher import DEMO_ADDRESS_ENV, FetchSettings
 from backend.main import (
     ALLOWED_ORIGINS_ENV,
     DEFAULT_WEB_ORIGIN,
+    EXTENSION_ORIGIN,
     allowed_origins_from_env,
     create_app,
 )
@@ -664,10 +665,10 @@ def test_cors_allows_only_web_app_origin(make_client):
 
 
 def test_allowed_origins_from_env_never_returns_wildcard(monkeypatch):
-    assert allowed_origins_from_env() == [DEFAULT_WEB_ORIGIN]
+    assert allowed_origins_from_env() == [DEFAULT_WEB_ORIGIN, EXTENSION_ORIGIN]
 
     monkeypatch.setenv(ALLOWED_ORIGINS_ENV, "*")
-    assert allowed_origins_from_env() == [DEFAULT_WEB_ORIGIN]
+    assert allowed_origins_from_env() == [DEFAULT_WEB_ORIGIN, EXTENSION_ORIGIN]
 
     monkeypatch.setenv(
         ALLOWED_ORIGINS_ENV,
@@ -677,6 +678,26 @@ def test_allowed_origins_from_env_never_returns_wildcard(monkeypatch):
     assert "*" not in origins
     assert "chrome-extension://abcdefghijklmnop" in origins
     assert DEFAULT_WEB_ORIGIN in origins
+
+
+def test_cors_allows_only_the_pinned_extension_origin_by_default(make_client):
+    client = make_client()
+    allowed = client.get("/stats", headers={"Origin": EXTENSION_ORIGIN})
+    assert allowed.headers["access-control-allow-origin"] == EXTENSION_ORIGIN
+
+    preflight = client.options(
+        "/analyze",
+        headers={
+            "Origin": EXTENSION_ORIGIN,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert preflight.headers["access-control-allow-origin"] == EXTENSION_ORIGIN
+
+    other_extension = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    blocked = client.get("/stats", headers={"Origin": other_extension})
+    assert "access-control-allow-origin" not in blocked.headers
 
 
 def test_cors_allows_extension_origin_when_configured(make_client, monkeypatch):
