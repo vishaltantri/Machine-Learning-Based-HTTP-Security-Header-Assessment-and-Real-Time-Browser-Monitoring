@@ -63,26 +63,34 @@ def _parse_demo_address(value: str | None) -> tuple[str, int] | None:
     return host, port
 
 
-def demo_address_from_env() -> str | None:
-    """Read HEADERGUARD_DEMO_ADDRESS. Return None when unset or invalid."""
-    parsed = _parse_demo_address(os.environ.get(DEMO_ADDRESS_ENV))
-    if parsed is None:
-        return None
-    return f"{parsed[0]}:{parsed[1]}"
+def demo_addresses_from_env() -> frozenset[str]:
+    """Read HEADERGUARD_DEMO_ADDRESS as a comma-separated list.
+
+    Return an empty set when unset.
+    """
+    raw = os.environ.get(DEMO_ADDRESS_ENV)
+    if not raw:
+        return frozenset()
+    addresses = set()
+    for item in raw.split(","):
+        parsed = _parse_demo_address(item)
+        if parsed is not None:
+            addresses.add(f"{parsed[0]}:{parsed[1]}")
+    return frozenset(addresses)
 
 
 @dataclass(frozen=True)
 class FetchSettings:
-    """Fetcher settings. The demo address is off by default."""
+    """Fetcher settings. The demo addresses are off by default."""
 
-    demo_address: str | None = None
+    demo_addresses: frozenset[str] = frozenset()
     timeout: float = DEFAULT_TIMEOUT
     max_redirects: int = MAX_REDIRECTS
     ssl_context: ssl.SSLContext | None = None
 
     @classmethod
     def from_env(cls) -> "FetchSettings":
-        return cls(demo_address=demo_address_from_env())
+        return cls(demo_addresses=demo_addresses_from_env())
 
 
 def settings_from_env() -> FetchSettings:
@@ -91,10 +99,9 @@ def settings_from_env() -> FetchSettings:
 
 
 def _is_demo_target(host: str, port: int, settings: FetchSettings) -> bool:
-    demo = _parse_demo_address(settings.demo_address)
-    if demo is None:
+    if not settings.demo_addresses:
         return False
-    return host.lower() == demo[0] and port == demo[1]
+    return f"{host.lower()}:{port}" in settings.demo_addresses
 
 
 def is_public_address(ip_text: str) -> bool:

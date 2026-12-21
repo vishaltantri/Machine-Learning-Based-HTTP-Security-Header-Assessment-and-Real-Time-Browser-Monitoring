@@ -133,15 +133,29 @@ def test_mixed_public_and_private_resolution_is_refused(monkeypatch):
 # Demo address setting
 
 def test_demo_setting_is_off_by_default():
-    assert settings_from_env().demo_address is None
+    assert settings_from_env().demo_addresses == frozenset()
 
 
 def test_demo_setting_reads_env_and_ignores_bad_values(monkeypatch):
     monkeypatch.setenv(DEMO_ADDRESS_ENV, "127.0.0.1:8080")
-    assert settings_from_env().demo_address == "127.0.0.1:8080"
+    assert settings_from_env().demo_addresses == frozenset({"127.0.0.1:8080"})
     for bad in ["", "localhost", "127.0.0.1:abc", "127.0.0.1:70000"]:
         monkeypatch.setenv(DEMO_ADDRESS_ENV, bad)
-        assert settings_from_env().demo_address is None
+        assert settings_from_env().demo_addresses == frozenset()
+
+
+def test_demo_setting_accepts_both_demo_addresses_and_nothing_else(monkeypatch):
+    monkeypatch.setenv(DEMO_ADDRESS_ENV, "127.0.0.1:8080, 127.0.0.1:8081")
+    settings = settings_from_env()
+    assert settings.demo_addresses == frozenset(
+        {"127.0.0.1:8080", "127.0.0.1:8081"}
+    )
+    assert fetcher._is_demo_target("127.0.0.1", 8080, settings)
+    assert fetcher._is_demo_target("127.0.0.1", 8081, settings)
+    assert not fetcher._is_demo_target("127.0.0.1", 8082, settings)
+    assert not fetcher._is_demo_target("127.0.0.1", 80, settings)
+    assert not fetcher._is_demo_target("localhost", 8080, settings)
+    assert not fetcher._is_demo_target("10.0.0.1", 8080, settings)
 
 
 def test_demo_address_is_blocked_when_setting_is_off():
@@ -154,7 +168,9 @@ def test_demo_address_is_blocked_when_setting_is_off():
 def test_only_exact_demo_address_is_allowed():
     with http_server(lambda handler: send_plain(handler)) as allowed_port:
         with http_server(lambda handler: send_plain(handler)) as other_port:
-            settings = FetchSettings(demo_address=f"127.0.0.1:{allowed_port}")
+            settings = FetchSettings(
+                demo_addresses=frozenset({f"127.0.0.1:{allowed_port}"})
+            )
             result = fetch(f"http://127.0.0.1:{allowed_port}/", settings)
             assert result["redirects"][0]["status"] == 200
 
@@ -180,7 +196,7 @@ def redirect_server(location):
 
 def test_redirect_to_private_address_is_refused():
     with http_server(redirect_server("http://10.0.0.1/")) as port:
-        settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+        settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
         with pytest.raises(FetchError) as excinfo:
             fetch(f"http://127.0.0.1:{port}/", settings)
         assert excinfo.value.code == "blocked_address"
@@ -188,7 +204,7 @@ def test_redirect_to_private_address_is_refused():
 
 def test_redirect_to_loopback_ipv6_is_refused():
     with http_server(redirect_server("http://[::1]/")) as port:
-        settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+        settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
         with pytest.raises(FetchError) as excinfo:
             fetch(f"http://127.0.0.1:{port}/", settings)
         assert excinfo.value.code == "blocked_address"
@@ -196,7 +212,7 @@ def test_redirect_to_loopback_ipv6_is_refused():
 
 def test_redirect_to_ipv4_mapped_address_is_refused():
     with http_server(redirect_server("http://[::ffff:127.0.0.1]/")) as port:
-        settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+        settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
         with pytest.raises(FetchError) as excinfo:
             fetch(f"http://127.0.0.1:{port}/", settings)
         assert excinfo.value.code == "blocked_address"
@@ -206,7 +222,7 @@ def test_redirect_to_other_loopback_port_is_refused():
     with http_server(lambda handler: send_plain(handler)) as other_port:
         location = f"http://127.0.0.1:{other_port}/"
         with http_server(redirect_server(location)) as port:
-            settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+            settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
             with pytest.raises(FetchError) as excinfo:
                 fetch(f"http://127.0.0.1:{port}/", settings)
             assert excinfo.value.code == "blocked_address"
@@ -220,7 +236,7 @@ def test_redirect_to_name_resolving_to_private_address_is_refused(monkeypatch):
 
     monkeypatch.setattr(fetcher, "_resolve", fake_resolve)
     with http_server(redirect_server("http://evil.example/")) as port:
-        settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+        settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
         with pytest.raises(FetchError) as excinfo:
             fetch(f"http://127.0.0.1:{port}/", settings)
         assert excinfo.value.code == "blocked_address"
@@ -251,7 +267,7 @@ def test_fetch_follows_redirects_records_hops_and_drops_cookie_values():
             )
 
     with http_server(respond) as port:
-        settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+        settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
         result = fetch(f"http://127.0.0.1:{port}/hidden?token=abc", settings)
 
     assert result["hostname"] == "127.0.0.1"
@@ -293,7 +309,7 @@ def test_fetch_follows_redirects_records_hops_and_drops_cookie_values():
 
 def test_too_many_redirects_is_refused():
     with http_server(redirect_server("/again")) as port:
-        settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+        settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
         with pytest.raises(FetchError) as excinfo:
             fetch(f"http://127.0.0.1:{port}/", settings)
         assert excinfo.value.code == "too_many_redirects"
@@ -301,7 +317,7 @@ def test_too_many_redirects_is_refused():
 
 def test_non_2xx_final_status_is_bad_status():
     with http_server(lambda handler: send_plain(handler, status=404)) as port:
-        settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+        settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
         with pytest.raises(FetchError) as excinfo:
             fetch(f"http://127.0.0.1:{port}/", settings)
         assert excinfo.value.code == "bad_status"
@@ -314,7 +330,7 @@ def test_slow_server_raises_timeout():
 
     with http_server(respond) as port:
         settings = FetchSettings(
-            demo_address=f"127.0.0.1:{port}", timeout=0.2
+            demo_addresses=frozenset({f"127.0.0.1:{port}"}), timeout=0.2
         )
         with pytest.raises(FetchError) as excinfo:
             fetch(f"http://127.0.0.1:{port}/", settings)
@@ -390,7 +406,7 @@ def test_https_connects_to_checked_ip_and_verifies_hostname(tls_cert, monkeypatc
     )
     with https_server(cert, key, lambda handler: send_plain(handler)) as port:
         settings = FetchSettings(
-            demo_address=f"localhost:{port}",
+            demo_addresses=frozenset({f"localhost:{port}"}),
             ssl_context=ssl.create_default_context(cafile=str(cert)),
         )
         result = fetch(f"https://localhost:{port}/", settings)
@@ -412,7 +428,7 @@ def test_https_rejects_certificate_for_another_hostname(tls_cert):
     cert, key = tls_cert
     with https_server(cert, key, lambda handler: send_plain(handler)) as port:
         settings = FetchSettings(
-            demo_address=f"127.0.0.1:{port}",
+            demo_addresses=frozenset({f"127.0.0.1:{port}"}),
             ssl_context=ssl.create_default_context(cafile=str(cert)),
         )
         with pytest.raises(FetchError) as excinfo:
@@ -424,7 +440,7 @@ def test_https_rejects_certificate_for_another_hostname(tls_cert):
 def test_https_rejects_untrusted_certificate(tls_cert):
     cert, key = tls_cert
     with https_server(cert, key, lambda handler: send_plain(handler)) as port:
-        settings = FetchSettings(demo_address=f"127.0.0.1:{port}")
+        settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))
         with pytest.raises(FetchError) as excinfo:
             fetch(f"https://127.0.0.1:{port}/", settings)
         assert excinfo.value.code == "tls_error"
