@@ -35,6 +35,7 @@ def rebuild_summaries(db_path: str | os.PathLike | None = None) -> dict:
             FROM study_sites s
             LEFT JOIN assessments a
               ON a.id = s.assessment_id AND a.is_study = 1
+             AND a.superseded = 0
             ORDER BY s.id
             """
         ).fetchall()

@@ -147,8 +147,11 @@ def _record_success(
     attempt: int,
     report: dict,
     present: dict,
+    run_id: int,
 ) -> None:
-    assessment_id = database.save_assessment(report, is_study=True)
+    assessment_id = database.save_assessment(
+        report, is_study=True, study_run_id=run_id
+    )
     conn = database.connect()
     try:
         with conn:
@@ -171,14 +174,16 @@ def _record_success(
                 """
                 INSERT INTO study_attempts (
                     site_id, attempt, outcome, failure_reason,
-                    error_code, error_message, recorded_at, assessment_id
-                ) VALUES (?, ?, 'scanned', NULL, NULL, NULL, ?, ?)
+                    error_code, error_message, recorded_at, assessment_id,
+                    study_run_id, superseded
+                ) VALUES (?, ?, 'scanned', NULL, NULL, NULL, ?, ?, ?, 0)
                 """,
                 (
                     site_id,
                     attempt,
                     report["created_at"],
                     assessment_id,
+                    run_id,
                 ),
             )
     finally:
@@ -191,6 +196,7 @@ def _record_failure(
     attempt: int,
     error: fetcher.FetchError,
     reason: str,
+    run_id: int,
 ) -> None:
     recorded_at = utc_now()
     conn = database.connect()
@@ -216,8 +222,9 @@ def _record_failure(
                 """
                 INSERT INTO study_attempts (
                     site_id, attempt, outcome, failure_reason,
-                    error_code, error_message, recorded_at, assessment_id
-                ) VALUES (?, ?, 'failed', ?, ?, ?, ?, NULL)
+                    error_code, error_message, recorded_at, assessment_id,
+                    study_run_id, superseded
+                ) VALUES (?, ?, 'failed', ?, ?, ?, ?, NULL, ?, 0)
                 """,
                 (
                     site_id,
@@ -226,6 +233,7 @@ def _record_failure(
                     error.code,
                     error.message,
                     recorded_at,
+                    run_id,
                 ),
             )
     finally:
@@ -238,16 +246,21 @@ def _scan_one(
     attempt: int,
     settings: fetcher.FetchSettings,
     fetch_fn,
+    run_id: int,
 ) -> tuple[str, str | None]:
     try:
         fetched = fetch_fn(site["url"], settings)
     except fetcher.FetchError as error:
         reason = failure_reason(error)
-        _record_failure(database, site["id"], attempt, error, reason)
+        _record_failure(
+            database, site["id"], attempt, error, reason, run_id
+        )
         return "failed", reason
     present = headers_present(fetched["headers"])
     report = build_report(fetched)
-    _record_success(database, site["id"], attempt, report, present)
+    _record_success(
+        database, site["id"], attempt, report, present, run_id
+    )
     return "scanned", None
 
 
@@ -311,14 +324,24 @@ def run_study(
     fetch_fn=fetcher.fetch,
     progress=None,
 ) -> dict:
-    """Scan pending study sites, then retry retryable failures once."""
+    """Run one clean full scan after archiving earlier study results."""
     sites = read_sites(sites_path)
-    initialised = _initialise_sites(database, sites)
     if settings is None:
         settings = fetcher.FetchSettings()
 
     started_at = utc_now()
+    archived_run_id = database.archive_study_results(started_at)
+    initialised = _initialise_sites(database, sites)
+    run_id = database.create_study_run(
+        started_at, fetcher.FETCHER_VERSION
+    )
     database.set_meta("study_scan_started_at", started_at)
+    database.set_meta("study_active_run_id", str(run_id))
+    database.set_meta("study_fetcher_version", fetcher.FETCHER_VERSION)
+    if archived_run_id is not None:
+        database.set_meta(
+            "study_archived_run_id", str(archived_run_id)
+        )
 
     pending = [site for site in initialised if site["status"] == "pending"]
     retry_queue = [
@@ -339,7 +362,7 @@ def run_study(
         finally:
             conn.close()
         outcome, reason = _scan_one(
-            database, site, attempt, settings, fetch_fn
+            database, site, attempt, settings, fetch_fn, run_id
         )
         did_scan = True
         if progress is not None:
@@ -359,7 +382,7 @@ def run_study(
         finally:
             conn.close()
         outcome, reason = _scan_one(
-            database, site, attempt, settings, fetch_fn
+            database, site, attempt, settings, fetch_fn, run_id
         )
         did_scan = True
         if progress is not None:
@@ -369,7 +392,9 @@ def run_study(
                 f"{outcome}{suffix}"
             )
 
-    database.set_meta("study_scan_finished_at", utc_now())
+    finished_at = utc_now()
+    database.finish_study_run(run_id, finished_at)
+    database.set_meta("study_scan_finished_at", finished_at)
     summary = rebuild_summaries(database.path)
     return summary
 
@@ -424,6 +449,14 @@ def rescan_redirect_failures(
     if settings is None:
         settings = fetcher.FetchSettings()
 
+    active_run = database.active_study_run()
+    if active_run is None:
+        run_id = database.create_study_run(
+            utc_now(), fetcher.FETCHER_VERSION
+        )
+    else:
+        run_id = int(active_run["id"])
+
     database.set_meta("study_rescan_started_at", utc_now())
     did_scan = False
     for site in targets:
@@ -435,7 +468,7 @@ def rescan_redirect_failures(
         finally:
             conn.close()
         outcome, reason = _scan_one(
-            database, site, attempt, settings, fetch_fn
+            database, site, attempt, settings, fetch_fn, run_id
         )
         did_scan = True
         if progress is not None:
@@ -498,7 +531,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         print(
-            f"Starting study scan with {args.pause:g}s pause, "
+            f"Starting clean full study scan (fetcher "
+            f"{fetcher.FETCHER_VERSION}) with {args.pause:g}s pause, "
             f"{args.timeout:g}s timeout, certificate checks on."
         )
         summary = run_study(

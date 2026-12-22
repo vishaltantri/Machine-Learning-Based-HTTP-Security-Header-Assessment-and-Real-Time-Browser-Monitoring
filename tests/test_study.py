@@ -797,3 +797,166 @@ def test_rescan_redirect_failures_only_touches_redirect_failures(tmp_path):
     assert "redirect" in note["value"].lower()
     assert summary["study"]["scanned"] == 2
     assert summary["study"]["failed"] == 2
+
+
+def test_full_rescan_archives_old_results_and_only_new_run_feeds_stats(
+    tmp_path,
+):
+    sites_path = tmp_path / "sites.csv"
+    with sites_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["url", "group", "name", "source", "checked"])
+        writer.writerow(
+            ["https://one.example/", "university", "One University", "test", ""]
+        )
+        writer.writerow(
+            ["https://two.example/", "government", "Two Ministry", "test", ""]
+        )
+    database = Database(tmp_path / "study.db")
+
+    def first_fetch(url, settings):
+        hostname = url.split("://", 1)[1].strip("/")
+        if hostname == "two.example":
+            raise fetcher.FetchError(
+                "bad_status", "The final response status is 403."
+            )
+        return success_fetch(hostname, ALL_HEADERS)
+
+    run_study(
+        database,
+        sites_path,
+        settings=fetcher.FetchSettings(),
+        pause=0,
+        sleep_fn=lambda seconds: None,
+        fetch_fn=first_fetch,
+        progress=lambda line: None,
+    )
+    conn = database.connect()
+    try:
+        old_assessment_id = conn.execute(
+            "SELECT assessment_id FROM study_sites "
+            "WHERE hostname = 'one.example'"
+        ).fetchone()["assessment_id"]
+        old_attempt_ids = [
+            row["id"]
+            for row in conn.execute(
+                "SELECT id FROM study_attempts ORDER BY id"
+            )
+        ]
+    finally:
+        conn.close()
+    assert old_assessment_id is not None
+    assert len(old_attempt_ids) == 2
+
+    second_headers = [
+        ("Strict-Transport-Security", "max-age=0"),
+        ("X-Frame-Options", "DENY"),
+    ]
+
+    def second_fetch(url, settings):
+        hostname = url.split("://", 1)[1].strip("/")
+        headers = second_headers if hostname == "one.example" else ALL_HEADERS
+        return success_fetch(hostname, headers)
+
+    summary = run_study(
+        database,
+        sites_path,
+        settings=fetcher.FetchSettings(),
+        pause=0,
+        sleep_fn=lambda seconds: None,
+        fetch_fn=second_fetch,
+        progress=lambda line: None,
+    )
+
+    assert summary["study"]["scanned"] == 2
+    assert summary["study"]["failed"] == 0
+    assert summary["study"]["by_group"]["university"][
+        "average_score"
+    ] == 15.0
+    assert summary["study"]["by_group"]["government"][
+        "average_score"
+    ] == 100.0
+    assert summary["header_presence"] == {
+        "Content-Security-Policy": 0.5,
+        "Strict-Transport-Security": 1.0,
+        "X-Frame-Options": 1.0,
+        "X-Content-Type-Options": 0.5,
+        "Referrer-Policy": 0.5,
+        "Permissions-Policy": 0.5,
+    }
+
+    client = TestClient(create_app(db_path=tmp_path / "study.db"))
+    stats = client.get("/stats").json()
+    assert stats["assessments"]["total"] == 2
+    assert stats["assessments"]["by_source"] == {"scan": 2, "manual": 0}
+    assert stats["assessments"]["by_class"] == {
+        "good": 1,
+        "needs_review": 0,
+        "weak": 1,
+    }
+    assert stats["assessments"]["average_score"] == 57.5
+    assert stats["study"]["scanned"] == 2
+    assert stats["study"]["failed"] == 0
+
+    conn = database.connect()
+    try:
+        runs = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT id, status, fetcher_version FROM study_runs "
+                "ORDER BY id"
+            )
+        ]
+        archive_rows = conn.execute(
+            "SELECT * FROM study_sites_archive ORDER BY hostname"
+        ).fetchall()
+        old_assessment = conn.execute(
+            "SELECT id, study_run_id, superseded FROM assessments "
+            "WHERE id = ?",
+            (old_assessment_id,),
+        ).fetchone()
+        old_attempts = conn.execute(
+            "SELECT id, study_run_id, superseded FROM study_attempts "
+            "WHERE id IN (?, ?)",
+            tuple(old_attempt_ids),
+        ).fetchall()
+        new_study = conn.execute(
+            "SELECT study_run_id, superseded, header_values "
+            "FROM assessments WHERE is_study = 1 AND superseded = 0"
+        ).fetchall()
+        new_attempts = conn.execute(
+            "SELECT study_run_id, superseded FROM study_attempts "
+            "WHERE superseded = 0"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert runs == [
+        (1, "superseded", "0.2"),
+        (2, "active", "0.2"),
+    ]
+    assert len(archive_rows) == 2
+    archive_by_host = {
+        row["hostname"]: row for row in archive_rows
+    }
+    assert archive_by_host["one.example"]["study_run_id"] == 1
+    assert archive_by_host["one.example"]["status"] == "scanned"
+    assert archive_by_host["one.example"]["superseded"] == 1
+    assert archive_by_host["two.example"]["status"] == "failed"
+    assert archive_by_host["two.example"]["failure_reason"] == "bad_status"
+    assert old_assessment["id"] == old_assessment_id
+    assert old_assessment["study_run_id"] == 1
+    assert old_assessment["superseded"] == 1
+    assert len(old_attempts) == 2
+    assert all(
+        row["study_run_id"] == 1 and row["superseded"] == 1
+        for row in old_attempts
+    )
+    assert len(new_study) == 2
+    assert all(row["study_run_id"] == 2 for row in new_study)
+    assert all(row["header_values"] is not None for row in new_study)
+    assert len(new_attempts) == 2
+    assert all(
+        row["study_run_id"] == 2 and row["superseded"] == 0
+        for row in new_attempts
+    )

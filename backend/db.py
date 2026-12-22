@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_DB_PATH = Path("data") / "headerguard.db"
@@ -21,7 +22,9 @@ CREATE TABLE IF NOT EXISTS assessments (
     cookies TEXT NOT NULL,
     redirects TEXT NOT NULL,
     tls TEXT,
-    header_values TEXT
+    header_values TEXT,
+    study_run_id INTEGER,
+    superseded INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -42,6 +45,15 @@ CREATE TABLE IF NOT EXISTS dataset_records (
     UNIQUE (source, domain)
 );
 
+CREATE TABLE IF NOT EXISTS study_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'superseded')),
+    fetcher_version TEXT NOT NULL,
+    superseded_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS study_sites (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     hostname TEXT NOT NULL UNIQUE,
@@ -60,6 +72,24 @@ CREATE TABLE IF NOT EXISTS study_sites (
     headers_present TEXT
 );
 
+CREATE TABLE IF NOT EXISTS study_sites_archive (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    study_run_id INTEGER NOT NULL,
+    site_id INTEGER NOT NULL,
+    hostname TEXT NOT NULL,
+    name TEXT NOT NULL,
+    grp TEXT NOT NULL,
+    status TEXT NOT NULL,
+    assessment_id INTEGER,
+    scanned_at TEXT,
+    failure_reason TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    headers_present TEXT,
+    archived_at TEXT NOT NULL,
+    superseded INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS study_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     site_id INTEGER NOT NULL,
@@ -70,6 +100,8 @@ CREATE TABLE IF NOT EXISTS study_attempts (
     error_message TEXT,
     recorded_at TEXT NOT NULL,
     assessment_id INTEGER,
+    study_run_id INTEGER,
+    superseded INTEGER NOT NULL DEFAULT 0,
     UNIQUE (site_id, attempt)
 );
 
@@ -158,13 +190,44 @@ class Database:
                 "ALTER TABLE assessments ADD COLUMN header_values TEXT"
             )
             conn.commit()
+        if "study_run_id" not in columns:
+            conn.execute(
+                "ALTER TABLE assessments ADD COLUMN study_run_id INTEGER"
+            )
+            conn.commit()
+        if "superseded" not in columns:
+            conn.execute(
+                "ALTER TABLE assessments ADD COLUMN superseded "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+            conn.commit()
+        attempt_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(study_attempts)")
+        }
+        if "study_run_id" not in attempt_columns:
+            conn.execute(
+                "ALTER TABLE study_attempts ADD COLUMN study_run_id INTEGER"
+            )
+            conn.commit()
+        if "superseded" not in attempt_columns:
+            conn.execute(
+                "ALTER TABLE study_attempts ADD COLUMN superseded "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+            conn.commit()
         return conn
 
     def connect(self) -> sqlite3.Connection:
         """Return a connection with the schema ready. Caller closes it."""
         return self._connect()
 
-    def save_assessment(self, report: dict, is_study: bool = False) -> int:
+    def save_assessment(
+        self,
+        report: dict,
+        is_study: bool = False,
+        study_run_id: int | None = None,
+    ) -> int:
         """Save a scan or manual report and return its new id."""
         header_values = None
         if is_study and isinstance(report.get("header_values"), dict):
@@ -181,8 +244,9 @@ class Database:
                     """
                     INSERT INTO assessments (
                         created_at, source, is_study, hostname, score, class,
-                        findings, cookies, redirects, tls, header_values
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        findings, cookies, redirects, tls, header_values,
+                        study_run_id, superseded
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                     """,
                     (
                         report["created_at"],
@@ -198,6 +262,7 @@ class Database:
                         if report["tls"] is not None
                         else None,
                         header_values,
+                        study_run_id if is_study else None,
                     ),
                 )
                 return int(cursor.lastrowid)
@@ -257,12 +322,162 @@ class Database:
             conn.close()
         return row["value"] if row is not None else None
 
+    def active_study_run(self) -> dict | None:
+        """Return the active study run, if one exists."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT id, started_at, finished_at, status, fetcher_version "
+                "FROM study_runs WHERE status = 'active' "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        return dict(row) if row is not None else None
+
+    def create_study_run(self, started_at: str, fetcher_version: str) -> int:
+        """Start a new active study run and return its id."""
+        conn = self._connect()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO study_runs (
+                        started_at, status, fetcher_version
+                    ) VALUES (?, 'active', ?)
+                    """,
+                    (started_at, fetcher_version),
+                )
+                return int(cursor.lastrowid)
+        finally:
+            conn.close()
+
+    def finish_study_run(self, run_id: int, finished_at: str) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE study_runs SET finished_at = ? WHERE id = ?",
+                    (finished_at, run_id),
+                )
+        finally:
+            conn.close()
+
+    def archive_study_results(self, archived_at: str) -> int | None:
+        """Archive the current study data and mark it superseded.
+
+        Old reports and attempts stay in place, marked superseded. The current
+        study site state is copied to study_sites_archive before reset.
+        """
+        if not archived_at:
+            archived_at = datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+        conn = self._connect()
+        try:
+            with conn:
+                run_row = conn.execute(
+                    "SELECT id FROM study_runs WHERE status = 'active' "
+                    "ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                old_run_id = int(run_row["id"]) if run_row is not None else None
+                if old_run_id is None:
+                    legacy_assessments = conn.execute(
+                        "SELECT COUNT(*) AS count FROM assessments "
+                        "WHERE is_study = 1 AND study_run_id IS NULL"
+                    ).fetchone()["count"]
+                    legacy_attempts = conn.execute(
+                        "SELECT COUNT(*) AS count FROM study_attempts "
+                        "WHERE study_run_id IS NULL"
+                    ).fetchone()["count"]
+                    if legacy_assessments or legacy_attempts:
+                        meta = {
+                            row["key"]: row["value"]
+                            for row in conn.execute(
+                                "SELECT key, value FROM meta"
+                            )
+                        }
+                        started = meta.get(
+                            "study_scan_started_at", archived_at
+                        )
+                        finished = (
+                            meta.get("study_rescan_finished_at")
+                            or meta.get("study_scan_finished_at")
+                            or archived_at
+                        )
+                        cursor = conn.execute(
+                            """
+                            INSERT INTO study_runs (
+                                started_at, finished_at, status,
+                                fetcher_version
+                            ) VALUES (?, ?, 'active', '0.1')
+                            """,
+                            (started, finished),
+                        )
+                        old_run_id = int(cursor.lastrowid)
+                if old_run_id is None:
+                    return None
+                conn.execute(
+                    "UPDATE assessments SET study_run_id = ?, "
+                    "superseded = 1 WHERE is_study = 1 "
+                    "AND study_run_id IS NULL",
+                    (old_run_id,),
+                )
+                conn.execute(
+                    "UPDATE assessments SET superseded = 1 "
+                    "WHERE is_study = 1 AND study_run_id = ?",
+                    (old_run_id,),
+                )
+                conn.execute(
+                    "UPDATE study_attempts SET study_run_id = ?, "
+                    "superseded = 1 WHERE study_run_id IS NULL",
+                    (old_run_id,),
+                )
+                conn.execute(
+                    "UPDATE study_attempts SET superseded = 1 "
+                    "WHERE study_run_id = ?",
+                    (old_run_id,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO study_sites_archive (
+                        study_run_id, site_id, hostname, name, grp, status,
+                        assessment_id, scanned_at, failure_reason, error_code,
+                        error_message, headers_present, archived_at,
+                        superseded
+                    )
+                    SELECT ?, id, hostname, name, grp, status,
+                           assessment_id, scanned_at, failure_reason,
+                           error_code, error_message, headers_present, ?, 1
+                    FROM study_sites
+                    """,
+                    (old_run_id, archived_at),
+                )
+                conn.execute(
+                    "UPDATE study_runs SET status = 'superseded', "
+                    "superseded_at = ? WHERE id = ?",
+                    (archived_at, old_run_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE study_sites
+                    SET status = 'pending', assessment_id = NULL,
+                        scanned_at = NULL, failure_reason = NULL,
+                        error_code = NULL, error_message = NULL,
+                        headers_present = NULL
+                    """
+                )
+                return old_run_id
+        finally:
+            conn.close()
+
     def assessment_stats(self) -> dict:
-        """Count saved reports and average their scores."""
+        """Count current saved reports and average their scores."""
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT source, class, score FROM assessments"
+                "SELECT source, class, score FROM assessments "
+                "WHERE superseded = 0"
             ).fetchall()
         finally:
             conn.close()

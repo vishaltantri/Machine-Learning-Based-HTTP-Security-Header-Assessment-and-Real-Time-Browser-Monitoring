@@ -20,6 +20,8 @@ from urllib.parse import quote, urljoin, urlsplit
 from core.cookies import assess_cookies
 
 DEMO_ADDRESS_ENV = "HEADERGUARD_DEMO_ADDRESS"
+FETCHER_VERSION = "0.2"
+USER_AGENT = f"HeaderGuard/{FETCHER_VERSION}"
 DEFAULT_TIMEOUT = 10.0
 MAX_REDIRECTS = 5
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
@@ -352,7 +354,7 @@ def _request_once(
             request = (
                 f"GET {target} HTTP/1.1\r\n"
                 f"Host: {_authority(host, port, scheme)}\r\n"
-                "User-Agent: HeaderGuard/0.1\r\n"
+                f"User-Agent: {USER_AGENT}\r\n"
                 "Accept: */*\r\n"
                 "Connection: close\r\n\r\n"
             ).encode("ascii")
