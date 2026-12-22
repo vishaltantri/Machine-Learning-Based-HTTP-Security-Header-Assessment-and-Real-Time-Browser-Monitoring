@@ -565,6 +565,13 @@ Response `200 OK`:
           "good": 5,
           "needs_review": 15,
           "weak": 18
+        },
+        "failure_reasons": {
+          "dns": 1,
+          "timeout": 0,
+          "connection": 1,
+          "tls": 0,
+          "bad_status": 0
         }
       },
       "government": {
@@ -576,6 +583,13 @@ Response `200 OK`:
           "good": 6,
           "needs_review": 12,
           "weak": 14
+        },
+        "failure_reasons": {
+          "dns": 0,
+          "timeout": 0,
+          "connection": 0,
+          "tls": 2,
+          "bad_status": 0
         }
       }
     }
@@ -597,6 +611,7 @@ Notes:
 - `assessments` counts saved reports only. Extension checks are not saved, so they are not counted.
 - `header_presence` values are fractions from 0 to 1 and count saved mini study scans only. Demo scans, manual checks and extension checks are not counted.
 - `study.by_group` totals count scans from the saved mini study. Failed scans stay in `failed` and are not replaced with made-up values.
+- `study.by_group.<group>.failure_reasons` counts failed scans in that group by reason. The keys are always `dns`, `timeout`, `connection`, `tls` and `bad_status`, and the values add up to the group `failed` count. When no study data exists, `study.by_group` is `{}`.
 - `dataset.unique_domains` counts each hostname once after removing domains that appear in both datasets. It is smaller than the sum of the two row counts.
 - All counts are real database values. The numbers above are examples only.
 
