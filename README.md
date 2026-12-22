@@ -151,9 +151,10 @@ private key.
 ```
 
 This downloads the raw files into `data/raw/` (not committed), keeps only the
-filtered rows, loads them into SQLite and rebuilds the summary tables. Expect
-370 DirFast rows, 526 CoreSec rows, 107 domains in both, and 789 unique
-domains.
+filtered rows, loads them into SQLite and rebuilds the summary tables. The
+saved snapshot used for this report (downloaded 2026-12-21) has 370 DirFast
+rows, 526 CoreSec rows, 107 domains in both, and 789 unique domains. DirFast
+updates daily, so a new download can have different counts.
 
 Scan all 60 study sites one at a time with a pause (about 7 minutes):
 
