@@ -19,6 +19,7 @@ from backend import fetcher
 from backend.db import (
     DEFAULT_DB_PATH,
     HEADER_PRESENCE_FIELDS,
+    SAVED_HEADER_FIELDS,
     Database,
 )
 from core.fixes import add_fixes
@@ -104,6 +105,16 @@ def headers_present(headers: list[tuple[str, str]]) -> dict:
     }
 
 
+def saveable_header_values(headers: list[tuple[str, str]]) -> dict:
+    """Keep only the security header values needed to recalculate a score."""
+    parsed = parse_headers(headers)
+    return {
+        name: parsed[name]
+        for name in SAVED_HEADER_FIELDS
+        if parsed.get(name)
+    }
+
+
 def build_report(fetched: dict) -> dict:
     result = add_fixes(assess(fetched["headers"]))
     return {
@@ -117,6 +128,7 @@ def build_report(fetched: dict) -> dict:
         "cookies": fetched["cookies"],
         "redirects": fetched["redirects"],
         "tls": fetched["tls"],
+        "header_values": saveable_header_values(fetched["headers"]),
     }
 
 
@@ -362,6 +374,81 @@ def run_study(
     return summary
 
 
+RESCAN_NOTE = (
+    "Rescanned only failed sites with redirect failures "
+    "(connection / too_many_redirects) after the fetcher fix that follows "
+    "redirect paths and queries. Other sites were not rescanned."
+)
+
+
+def rescan_redirect_failures(
+    database: Database,
+    sites_path: str | os.PathLike = SITES_PATH,
+    settings: fetcher.FetchSettings | None = None,
+    pause: float = 3.0,
+    sleep_fn=time.sleep,
+    fetch_fn=fetcher.fetch,
+    progress=None,
+) -> dict:
+    """Rescan only failed study sites with redirect failures."""
+    sites = read_sites(sites_path)
+    _initialise_sites(database, sites)
+    site_by_host = {site["hostname"]: site for site in sites}
+    conn = database.connect()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, hostname, grp FROM study_sites
+            WHERE status = 'failed'
+              AND failure_reason = 'connection'
+              AND error_code = 'too_many_redirects'
+            ORDER BY id
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    targets = []
+    for row in rows:
+        site = site_by_host.get(row["hostname"])
+        if site is None:
+            continue
+        targets.append(
+            {
+                **site,
+                "id": row["id"],
+                "group": row["grp"],
+                "status": "failed",
+                "failure_reason": "connection",
+            }
+        )
+    if settings is None:
+        settings = fetcher.FetchSettings()
+
+    database.set_meta("study_rescan_started_at", utc_now())
+    did_scan = False
+    for site in targets:
+        if did_scan and pause > 0:
+            sleep_fn(pause)
+        conn = database.connect()
+        try:
+            attempt = _next_attempt(conn, site["id"])
+        finally:
+            conn.close()
+        outcome, reason = _scan_one(
+            database, site, attempt, settings, fetch_fn
+        )
+        did_scan = True
+        if progress is not None:
+            suffix = f" ({reason})" if reason else ""
+            progress(
+                f"rescan redirect {site['name']} [{site['hostname']}]: "
+                f"{outcome}{suffix}"
+            )
+    database.set_meta("study_rescan_note", RESCAN_NOTE)
+    database.set_meta("study_rescan_finished_at", utc_now())
+    return rebuild_summaries(database.path)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Scan study sites once, slowly, and retry DNS, timeout "
@@ -389,20 +476,38 @@ def main(argv: list[str] | None = None) -> int:
         default=fetcher.DEFAULT_TIMEOUT,
         help="Request timeout in seconds.",
     )
+    parser.add_argument(
+        "--rescan-redirects",
+        action="store_true",
+        help="Rescan only failed sites with redirect failures.",
+    )
     args = parser.parse_args(argv)
     database = Database(args.db)
     settings = fetcher.FetchSettings(timeout=args.timeout)
-    print(
-        f"Starting study scan with {args.pause:g}s pause, "
-        f"{args.timeout:g}s timeout, certificate checks on."
-    )
-    summary = run_study(
-        database,
-        args.sites,
-        settings=settings,
-        pause=args.pause,
-        progress=print,
-    )
+    if args.rescan_redirects:
+        print(
+            f"Rescanning only failed redirect sites with {args.pause:g}s pause, "
+            f"{args.timeout:g}s timeout, certificate checks on."
+        )
+        summary = rescan_redirect_failures(
+            database,
+            args.sites,
+            settings=settings,
+            pause=args.pause,
+            progress=print,
+        )
+    else:
+        print(
+            f"Starting study scan with {args.pause:g}s pause, "
+            f"{args.timeout:g}s timeout, certificate checks on."
+        )
+        summary = run_study(
+            database,
+            args.sites,
+            settings=settings,
+            pause=args.pause,
+            progress=print,
+        )
     study = summary["study"]
     print(
         f"Study done: {study['total_sites']} total, "

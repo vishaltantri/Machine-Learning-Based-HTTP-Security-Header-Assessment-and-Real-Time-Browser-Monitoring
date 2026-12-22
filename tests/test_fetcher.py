@@ -307,6 +307,104 @@ def test_fetch_follows_redirects_records_hops_and_drops_cookie_values():
     assert "/hidden" not in text
 
 
+def test_redirect_to_path_works_and_no_path_is_recorded():
+    seen = []
+
+    def respond(handler):
+        seen.append(handler.path)
+        if handler.path == "/to/en":
+            handler.send_response(302)
+            handler.send_header("Location", "/en?lang=hi")
+            handler.end_headers()
+        elif handler.path == "/en?lang=hi":
+            send_plain(
+                handler,
+                status=200,
+                headers=[
+                    ("X-Frame-Options", "DENY"),
+                    (
+                        "Set-Cookie",
+                        f"session={SECRET}; Path=/; Secure; HttpOnly; SameSite=Lax",
+                    ),
+                ],
+            )
+        else:
+            send_plain(handler, status=404)
+
+    with http_server(respond) as port:
+        settings = FetchSettings(
+            demo_addresses=frozenset({f"127.0.0.1:{port}"})
+        )
+        result = fetch(f"http://127.0.0.1:{port}/to/en", settings)
+
+    assert seen == ["/to/en", "/en?lang=hi"]
+    assert [hop["status"] for hop in result["redirects"]] == [302, 200]
+    for hop in result["redirects"]:
+        assert set(hop) == {
+            "hop",
+            "scheme",
+            "host",
+            "port",
+            "status",
+            "location_scheme",
+            "location_host",
+        }
+    text = json.dumps(result)
+    assert "/to/en" not in text
+    assert "/en" not in text
+    assert "lang=hi" not in text
+    assert SECRET not in text
+
+
+def test_relative_redirect_location_uses_current_path():
+    seen = []
+
+    def respond(handler):
+        seen.append(handler.path)
+        if handler.path == "/":
+            handler.send_response(302)
+            handler.send_header("Location", "home")
+            handler.end_headers()
+        elif handler.path == "/home":
+            send_plain(handler, status=200)
+        else:
+            send_plain(handler, status=404)
+
+    with http_server(respond) as port:
+        settings = FetchSettings(
+            demo_addresses=frozenset({f"127.0.0.1:{port}"})
+        )
+        result = fetch(f"http://127.0.0.1:{port}/", settings)
+
+    assert seen == ["/", "/home"]
+    assert result["redirects"][1]["status"] == 200
+    text = json.dumps(result)
+    assert "/home" not in text
+
+
+def test_redirect_path_loop_still_fails():
+    seen = []
+
+    def respond(handler):
+        seen.append(handler.path)
+        handler.send_response(302)
+        handler.send_header(
+            "Location", "/b" if handler.path == "/a" else "/a"
+        )
+        handler.end_headers()
+
+    with http_server(respond) as port:
+        settings = FetchSettings(
+            demo_addresses=frozenset({f"127.0.0.1:{port}"})
+        )
+        with pytest.raises(FetchError) as excinfo:
+            fetch(f"http://127.0.0.1:{port}/a", settings)
+
+    assert excinfo.value.code == "too_many_redirects"
+    assert set(seen) == {"/a", "/b"}
+    assert len(seen) == 6
+
+
 def test_too_many_redirects_is_refused():
     with http_server(redirect_server("/again")) as port:
         settings = FetchSettings(demo_addresses=frozenset({f"127.0.0.1:{port}"}))

@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS assessments (
     findings TEXT NOT NULL,
     cookies TEXT NOT NULL,
     redirects TEXT NOT NULL,
-    tls TEXT
+    tls TEXT,
+    header_values TEXT
 );
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -123,6 +124,11 @@ HEADER_PRESENCE_FIELDS = (
     "Permissions-Policy",
 )
 
+SAVED_HEADER_FIELDS = (
+    *HEADER_PRESENCE_FIELDS,
+    "Content-Security-Policy-Report-Only",
+)
+
 FAILURE_REASONS = ("dns", "timeout", "connection", "tls", "bad_status")
 STUDY_GROUPS = ("university", "government")
 
@@ -147,6 +153,11 @@ class Database:
                 "ADD COLUMN is_study INTEGER NOT NULL DEFAULT 0"
             )
             conn.commit()
+        if "header_values" not in columns:
+            conn.execute(
+                "ALTER TABLE assessments ADD COLUMN header_values TEXT"
+            )
+            conn.commit()
         return conn
 
     def connect(self) -> sqlite3.Connection:
@@ -155,6 +166,14 @@ class Database:
 
     def save_assessment(self, report: dict, is_study: bool = False) -> int:
         """Save a scan or manual report and return its new id."""
+        header_values = None
+        if is_study and isinstance(report.get("header_values"), dict):
+            filtered = {
+                name: [str(value) for value in report["header_values"][name]]
+                for name in SAVED_HEADER_FIELDS
+                if report["header_values"].get(name)
+            }
+            header_values = json.dumps(filtered)
         conn = self._connect()
         try:
             with conn:
@@ -162,8 +181,8 @@ class Database:
                     """
                     INSERT INTO assessments (
                         created_at, source, is_study, hostname, score, class,
-                        findings, cookies, redirects, tls
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        findings, cookies, redirects, tls, header_values
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         report["created_at"],
@@ -178,6 +197,7 @@ class Database:
                         json.dumps(report["tls"])
                         if report["tls"] is not None
                         else None,
+                        header_values,
                     ),
                 )
                 return int(cursor.lastrowid)

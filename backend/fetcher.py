@@ -15,7 +15,7 @@ import ssl
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.client import HTTPException, HTTPResponse
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from core.cookies import assess_cookies
 
@@ -181,7 +181,24 @@ def _authority(host: str, port: int, scheme: str, include_default: bool = False)
     return host_part
 
 
-def _initial_target(url: str, settings: FetchSettings) -> tuple[str, str, int]:
+def _request_target(parts) -> str:
+    """Build a request path and query. Keep it in memory only."""
+    path = parts.path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    target = quote(path, safe="/%:@!$&'()*+,;=-._~")
+    if parts.query:
+        target += "?" + quote(
+            parts.query, safe="=&%/:?@!$'()*+,;.-_~"
+        )
+    if any(character in target for character in "\r\n\t "):
+        raise FetchError("invalid_url", "The URL path is not valid.")
+    return target
+
+
+def _initial_target(
+    url: str, settings: FetchSettings
+) -> tuple[str, str, int, str]:
     if not isinstance(url, str) or not url.strip():
         raise FetchError("invalid_url", "The URL is empty.")
     text = url.strip()
@@ -205,12 +222,13 @@ def _initial_target(url: str, settings: FetchSettings) -> tuple[str, str, int]:
         explicit_port = parts.port
     except ValueError as exc:
         raise FetchError("invalid_url", "The URL port is not valid.") from exc
+    target = _request_target(parts)
     default_port = 443 if scheme == "https" else 80
     effective_port = explicit_port if explicit_port is not None else default_port
     if _is_demo_target(host, effective_port, settings):
-        return scheme, host, effective_port
+        return scheme, host, effective_port, target
     # Other targets always start at http:// on port 80.
-    return "http", host, 80
+    return "http", host, 80, target
 
 
 def _redirect_target(
@@ -218,9 +236,13 @@ def _redirect_target(
     scheme: str,
     host: str,
     port: int,
+    target: str,
     settings: FetchSettings,
-) -> tuple[str, str, int]:
-    base = f"{scheme}://{_authority(host, port, scheme, include_default=True)}/"
+) -> tuple[str, str, int, str]:
+    base = (
+        f"{scheme}://{_authority(host, port, scheme, include_default=True)}"
+        f"{target}"
+    )
     try:
         parts = urlsplit(urljoin(base, location.strip()))
     except ValueError as exc:
@@ -235,11 +257,12 @@ def _redirect_target(
         explicit_port = parts.port
     except ValueError as exc:
         raise FetchError("invalid_url", "The redirect port is not valid.") from exc
+    next_target = _request_target(parts)
     default_port = 443 if next_scheme == "https" else 80
     effective_port = explicit_port if explicit_port is not None else default_port
     if _is_demo_target(next_host, effective_port, settings):
-        return next_scheme, next_host, effective_port
-    return next_scheme, next_host, default_port
+        return next_scheme, next_host, effective_port, next_target
+    return next_scheme, next_host, default_port, next_target
 
 
 def _cert_field(cert_part, keys: tuple[str, ...]) -> str:
@@ -287,7 +310,11 @@ def _tls_details(sock: ssl.SSLSocket) -> dict:
 
 
 def _request_once(
-    scheme: str, host: str, port: int, settings: FetchSettings
+    scheme: str,
+    host: str,
+    port: int,
+    settings: FetchSettings,
+    target: str = "/",
 ) -> _Response:
     addresses = _check_addresses(host, port, settings)
     timed_out = False
@@ -323,7 +350,7 @@ def _request_once(
                 tls_info = _tls_details(sock)
 
             request = (
-                "GET / HTTP/1.1\r\n"
+                f"GET {target} HTTP/1.1\r\n"
                 f"Host: {_authority(host, port, scheme)}\r\n"
                 "User-Agent: HeaderGuard/0.1\r\n"
                 "Accept: */*\r\n"
@@ -364,6 +391,7 @@ def _follow(
     scheme: str,
     host: str,
     port: int,
+    target: str,
     response: _Response,
     settings: FetchSettings,
 ) -> dict:
@@ -379,8 +407,8 @@ def _follow(
         if response.status in REDIRECT_STATUSES and location:
             if len(redirects) >= settings.max_redirects:
                 raise FetchError("too_many_redirects", "More than 5 redirects.")
-            next_scheme, next_host, next_port = _redirect_target(
-                location, scheme, host, port, settings
+            next_scheme, next_host, next_port, next_target = _redirect_target(
+                location, scheme, host, port, target, settings
             )
             redirects.append(
                 {
@@ -394,8 +422,11 @@ def _follow(
                 }
             )
             scheme, host, port = next_scheme, next_host, next_port
+            target = next_target
             try:
-                response = _request_once(scheme, host, port, settings)
+                response = _request_once(
+                    scheme, host, port, settings, target
+                )
             except _NoAnswer as exc:
                 raise _no_answer_error(exc) from None
             continue
@@ -435,22 +466,22 @@ def _follow(
 def fetch(url: str, settings: FetchSettings | None = None) -> dict:
     """Fetch a URL safely and return headers, cookies, redirects and TLS."""
     settings = settings or FetchSettings.from_env()
-    scheme, host, port = _initial_target(url, settings)
+    scheme, host, port, target = _initial_target(url, settings)
 
     if _is_demo_target(host, port, settings):
         try:
-            response = _request_once(scheme, host, port, settings)
+            response = _request_once(scheme, host, port, settings, target)
         except _NoAnswer as exc:
             raise _no_answer_error(exc) from None
-        return _follow(scheme, host, port, response, settings)
+        return _follow(scheme, host, port, target, response, settings)
 
     try:
-        response = _request_once("http", host, 80, settings)
-        first = ("http", host, 80, response)
+        response = _request_once("http", host, 80, settings, target)
+        first = ("http", host, 80, target, response)
     except _NoAnswer as first_failure:
         try:
-            response = _request_once("https", host, 443, settings)
-            first = ("https", host, 443, response)
+            response = _request_once("https", host, 443, settings, target)
+            first = ("https", host, 443, target, response)
         except _NoAnswer as second_failure:
             timed_out = first_failure.timed_out or second_failure.timed_out
             raise _no_answer_error(_NoAnswer(timed_out=timed_out)) from None

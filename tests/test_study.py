@@ -11,8 +11,19 @@ from backend.db import Database
 from backend.main import create_app
 from core.rules import assess
 from study.datasets import load_datasets
-from study.scan import failure_reason, run_study
+from study.scan import failure_reason, rescan_redirect_failures, run_study
 from study.summarise import rebuild_summaries
+
+SECRET = "SUPER_SECRET_COOKIE_VALUE_98765"
+SAVED_HEADER_FIELDS = {
+    "Content-Security-Policy",
+    "Content-Security-Policy-Report-Only",
+    "Strict-Transport-Security",
+    "X-Frame-Options",
+    "X-Content-Type-Options",
+    "Referrer-Policy",
+    "Permissions-Policy",
+}
 
 ALL_HEADERS = [
     ("Content-Security-Policy", "default-src 'self'; object-src 'none'"),
@@ -579,3 +590,210 @@ def test_study_scan_retries_once_marks_study_and_rebuilds_summary(tmp_path):
     )
     assert "Study sites: 7 total, 4 scanned, 3 failed." in result.stdout
     assert "unique_domains=0" in result.stdout
+
+
+def test_study_saves_only_security_header_values_and_cookie_values_without_secret(
+    tmp_path,
+):
+    sites_path = tmp_path / "sites.csv"
+    with sites_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["url", "group", "name", "source", "checked"])
+        writer.writerow(
+            ["https://one.example/", "university", "One University", "test", ""]
+        )
+    database = Database(tmp_path / "study.db")
+
+    headers = ALL_HEADERS + [
+        ("Content-Security-Policy-Report-Only", "default-src 'none'"),
+        ("Server", "test-server"),
+        ("X-Custom", "other-header"),
+        ("Set-Cookie", f"session={SECRET}; Secure; HttpOnly; SameSite=Lax"),
+    ]
+
+    def fake_fetch(url, settings):
+        fetched = success_fetch("one.example", headers)
+        fetched["cookies"] = [
+            {
+                "name": "session",
+                "secure": True,
+                "http_only": True,
+                "same_site": "Lax",
+                "findings": [],
+            }
+        ]
+        return fetched
+
+    run_study(
+        database,
+        sites_path,
+        settings=fetcher.FetchSettings(),
+        pause=0,
+        sleep_fn=lambda seconds: None,
+        fetch_fn=fake_fetch,
+        progress=lambda line: None,
+    )
+
+    # A non-study report never saves header values.
+    manual = {
+        "created_at": "2026-12-21T10:00:00Z",
+        "source": "manual",
+        "hostname": "manual.example",
+        "score": 60,
+        "class": "needs_review",
+        "findings": [],
+        "cookies": [],
+        "redirects": [],
+        "tls": None,
+        "header_values": {"X-Frame-Options": ["DENY"]},
+    }
+    manual_id = database.save_assessment(manual, is_study=False)
+
+    conn = database.connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, is_study, score, class, findings, header_values "
+            "FROM assessments ORDER BY id"
+        ).fetchall()
+        all_text = json.dumps([dict(row) for row in rows])
+    finally:
+        conn.close()
+
+    by_study = {row["is_study"]: row for row in rows}
+    study_row = by_study[1]
+    assert by_study[0]["id"] == manual_id
+    assert by_study[0]["header_values"] is None
+    assert study_row["header_values"] is not None
+    saved = json.loads(study_row["header_values"])
+    assert set(saved) == SAVED_HEADER_FIELDS
+    assert saved["Content-Security-Policy-Report-Only"] == ["default-src 'none'"]
+    assert saved["X-Frame-Options"] == ["DENY"]
+    assert "test-server" not in all_text
+    assert "other-header" not in all_text
+    assert SECRET not in all_text
+
+    # The saved values recalculate the same result.
+    recalculated = assess(saved)
+    assert recalculated["score"] == study_row["score"]
+    assert recalculated["class"] == study_row["class"]
+    saved_findings = json.loads(study_row["findings"])
+    assert [item["id"] for item in recalculated["findings"]] == [
+        item["id"] for item in saved_findings
+    ]
+
+
+def test_rescan_redirect_failures_only_touches_redirect_failures(tmp_path):
+    sites_path = tmp_path / "sites.csv"
+    rows = [
+        ("https://redir.example/", "university", "Redirect University"),
+        ("https://tls.example/", "university", "TLS University"),
+        ("https://dns.example/", "government", "DNS Ministry"),
+        ("https://ok.example/", "government", "OK Ministry"),
+    ]
+    with sites_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["url", "group", "name", "source", "checked"])
+        for url, group, name in rows:
+            writer.writerow([url, group, name, "test", ""])
+    database = Database(tmp_path / "study.db")
+
+    def first_fetch(url, settings):
+        hostname = url.split("://", 1)[1].strip("/")
+        if hostname == "redir.example":
+            raise fetcher.FetchError(
+                "too_many_redirects", "More than 5 redirects."
+            )
+        if hostname == "tls.example":
+            raise fetcher.FetchError(
+                "tls_error", "The certificate is invalid or expired."
+            )
+        if hostname == "dns.example":
+            raise fetcher.FetchError("fetch_failed", "DNS lookup failed.")
+        return success_fetch(hostname, ALL_HEADERS)
+
+    run_study(
+        database,
+        sites_path,
+        settings=fetcher.FetchSettings(),
+        pause=0,
+        sleep_fn=lambda seconds: None,
+        fetch_fn=first_fetch,
+        progress=lambda line: None,
+    )
+    conn = database.connect()
+    try:
+        before = {
+            row["hostname"]: dict(row)
+            for row in conn.execute(
+                "SELECT hostname, status, assessment_id, failure_reason, "
+                "error_code FROM study_sites"
+            )
+        }
+        attempts_before = {
+            row["hostname"]: row["count"]
+            for row in conn.execute(
+                "SELECT s.hostname, COUNT(*) AS count FROM study_attempts a "
+                "JOIN study_sites s ON s.id = a.site_id GROUP BY s.hostname"
+            )
+        }
+    finally:
+        conn.close()
+
+    calls = []
+
+    def second_fetch(url, settings):
+        hostname = url.split("://", 1)[1].strip("/")
+        calls.append(hostname)
+        return success_fetch(hostname, ALL_HEADERS)
+
+    summary = rescan_redirect_failures(
+        database,
+        sites_path,
+        settings=fetcher.FetchSettings(),
+        pause=0,
+        sleep_fn=lambda seconds: None,
+        fetch_fn=second_fetch,
+        progress=lambda line: None,
+    )
+
+    assert calls == ["redir.example"]
+    conn = database.connect()
+    try:
+        after = {
+            row["hostname"]: dict(row)
+            for row in conn.execute(
+                "SELECT hostname, status, assessment_id, failure_reason, "
+                "error_code FROM study_sites"
+            )
+        }
+        attempts_after = {
+            row["hostname"]: row["count"]
+            for row in conn.execute(
+                "SELECT s.hostname, COUNT(*) AS count FROM study_attempts a "
+                "JOIN study_sites s ON s.id = a.site_id GROUP BY s.hostname"
+            )
+        }
+        note = conn.execute(
+            "SELECT value FROM meta WHERE key = 'study_rescan_note'"
+        ).fetchone()
+        redir_attempts = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT attempt, outcome FROM study_attempts a "
+                "JOIN study_sites s ON s.id = a.site_id "
+                "WHERE s.hostname = 'redir.example' ORDER BY attempt"
+            )
+        ]
+    finally:
+        conn.close()
+
+    assert after["redir.example"]["status"] == "scanned"
+    assert after["redir.example"]["assessment_id"] is not None
+    assert redir_attempts == [(1, "failed"), (2, "failed"), (3, "scanned")]
+    for hostname in ("tls.example", "dns.example", "ok.example"):
+        assert after[hostname] == before[hostname]
+        assert attempts_after[hostname] == attempts_before[hostname]
+    assert note is not None
+    assert "redirect" in note["value"].lower()
+    assert summary["study"]["scanned"] == 2
+    assert summary["study"]["failed"] == 2
